@@ -373,6 +373,18 @@ def inject_styles() -> None:
         [data-testid="stMetricValue"] {{
             font-size: 1.7rem; font-weight: 500; letter-spacing: -.02em; font-variant-numeric: tabular-nums;
         }}
+        .st-key-dashboard_summary [data-testid="stMetric"] {{
+            box-sizing: border-box; height: 120px; container-type: inline-size;
+        }}
+        .st-key-dashboard_summary [data-testid="stMetricValue"] {{font-size: clamp(.85rem, 10cqi, 1.7rem);}}
+        @media (max-width: 860px) {{
+            .st-key-dashboard_summary [data-testid="stHorizontalBlock"] {{
+                display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+            }}
+            .st-key-dashboard_summary [data-testid="stColumn"] {{width: auto; min-width: 0;}}
+            .st-key-dashboard_summary [data-testid="stColumn"]:has(.hero) {{grid-column: 1 / -1;}}
+            .st-key-dashboard_summary [data-testid="stMetric"] {{padding-inline: .8rem;}}
+        }}
         [data-testid="stDataFrame"] {{border-radius: 16px; overflow: hidden;}}
         [data-testid="stImage"] img, [data-testid="stPyplot"] img {{border-radius: 16px;}}
         [data-testid="stExpander"] details {{border: 0; border-radius: 16px; background: var(--surface);}}
@@ -497,15 +509,18 @@ def render_single_stock(stocks: dict[str, pd.DataFrame], stock_label: str | None
     change_percent = latest["change_percent"] if previous is not None else None
     name = latest.get("stock_name") or stock_label
     # 標題與重點數字排成同一列，圖表與分頁才能在一個畫面內看完，不用往下捲。
-    hero, *metric_columns = st.columns([2.2, 1, 1, 1, 1.2], vertical_alignment="center")
+    summary = st.container(key="dashboard_summary")
+    hero, *metric_columns = summary.columns([2.2, 1, 1, 1, 1], vertical_alignment="center")
     hero.markdown(
         f'<div class="hero"><h1 style="margin:0">{name}（{latest["stock_id"]}）</h1>'
         f'<p style="margin:.4rem 0 0">{start_date} ～ {end_date}</p></div>',
         unsafe_allow_html=True,
     )
-    metric_columns[0].metric("最新收盤價", format_number(latest["close"]),
-                             f"{format_number(change)} ({format_number(change_percent, '%')})",
-                             delta_color="inverse")
+    metric_columns[0].metric(
+        "最新收盤價", format_number(latest["close"]),
+        f"{format_number(change)} ({format_number(change_percent, '%')})",
+        delta_color="inverse",
+    )
     metric_columns[1].metric("區間最高價", format_number(filtered["high"].max()))
     metric_columns[2].metric("區間最低價", format_number(filtered["low"].min()))
     metric_columns[3].metric("最新成交量（股）", format_number(latest.get("trade_volume")))
@@ -722,21 +737,11 @@ def render_dashboard_toolbar(page: str):
     return (selected_stock if selected_stock in STOCK_FILES else next(iter(STOCK_FILES), None)), date_slot
 
 
-def main() -> None:
-    # Complete any queued lookup before rendering UI. Success routes to the
-    # stock dashboard; failures rerun with a visible error and no stale overlay.
-    pending = st.session_state.pop("dashboard_pending_search", None)
-    if pending:
-        perform_stock_search(pending, navigate, days=180,
-                             available_stock_labels=list(STOCK_FILES))
+def render_page(page: str) -> None:
     refresh_stock_files()
-    page = st.session_state.get("active_page", "首頁")
     watchlist_message = st.session_state.pop("watchlist_action_message", None)
     if watchlist_message:
         st.success(watchlist_message)
-    if page == "查詢股票":  # backward-compatible return from an old session
-        navigate("個股儀表板")
-        page = "個股儀表板"
     if page == "首頁":
         render_home(list(STOCK_FILES), load_home_quotes(), navigate)
         return
@@ -773,6 +778,37 @@ def main() -> None:
         render_single_stock(stocks, stock_label, date_slot)
     if page == DASHBOARD_STOCK_PAGE:
         render_queried_stock_history()
+
+
+def main() -> None:
+    # Complete any queued lookup before rendering UI. Success routes to the
+    # stock dashboard; failures rerun with a visible error and no stale overlay.
+    pending = st.session_state.pop("dashboard_pending_search", None)
+    if pending:
+        perform_stock_search(pending, navigate, days=180,
+                             available_stock_labels=list(STOCK_FILES))
+
+    page = st.session_state.get("active_page", "首頁")
+    if page == "查詢股票":  # backward-compatible return from an old session
+        navigate(DASHBOARD_STOCK_PAGE)
+        page = DASHBOARD_STOCK_PAGE
+
+    previous_page, slot = st.session_state.get("rendered_page_slot", (page, 0))
+    if page != previous_page:
+        slot = 1 - slot
+    st.session_state["rendered_page_slot"] = (page, slot)
+
+    # Streamlit keeps children of a container at the same position until the
+    # rerun finishes. Clear the old slot and mount the new page in an empty one.
+    if slot == 0:
+        content = st.container()
+        st.empty()
+    else:
+        st.empty()
+        content = st.container()
+    with content:
+        render_page(page)
+
 
 if __name__ == "__main__":
     main()

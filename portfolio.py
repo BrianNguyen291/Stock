@@ -199,7 +199,8 @@ def _render_overview(summary: pd.DataFrame) -> None:
         st.info("尚未記錄持股，請在下方輸入買進價、張數與日期。")
         return
     totals = portfolio_totals(summary)
-    cost_col, value_col, pnl_col, return_col = st.columns(4)
+    cards = st.container(key="dashboard_summary")
+    cost_col, value_col, pnl_col, return_col = cards.columns(4)
     cost_col.metric("總成本（元）", _money(totals["cost"]))
     value_col.metric("目前市值（元）", _money(totals["market_value"]))
     # delta_color="inverse"：正數顯示紅色，符合台股漲紅跌綠。
