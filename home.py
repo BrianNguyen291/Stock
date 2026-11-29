@@ -300,7 +300,7 @@ body:has(.st-key-market_shell) [role="option"]:is(:hover, [data-focused]) {{ bac
 .section-title h2 {{ color: var(--ink); font-size: 1.5rem; font-weight: 500; letter-spacing: -.02em; padding: 0; margin: 0; }}
 .section-title p {{ color: var(--dim); font-size: .9rem; margin: .25rem 0 0; }}
 .st-key-market_cards [data-testid="stHorizontalBlock"] {{
-  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem;
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-rows: 1fr; gap: .75rem;
 }}
 .st-key-market_cards [data-testid="stColumn"],
 .st-key-market_cards [data-testid="stElementContainer"]:has(.stock-card),
@@ -310,9 +310,13 @@ body:has(.st-key-market_shell) [role="option"]:is(:hover, [data-focused]) {{ bac
 @media (max-width: 640px) {{
   .st-key-market_cards [data-testid="stHorizontalBlock"] {{ grid-template-columns: minmax(0, 1fr); }}
 }}
+/* 讓每張卡片撐滿整列高度：沒有「查看個股」按鈕的加權指數卡也與其他卡片同高 */
+.st-key-market_cards [data-testid="stColumn"] [data-testid="stLayoutWrapper"]:has(> [class*="st-key-market_card_"]) {{
+  flex: 1 1 auto;
+}}
 [class*="st-key-market_card_"] {{
   background: var(--surface); border-radius: 24px; padding: 1.1rem; gap: .7rem;
-  box-sizing: border-box; height: calc(13rem + 56px); width: 100%;
+  box-sizing: border-box; height: 100%; width: 100%;
   transition: background .2s ease;
 }}
 [class*="st-key-market_card_"]:hover {{ background: var(--surface-hover); }}
