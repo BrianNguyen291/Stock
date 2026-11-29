@@ -179,3 +179,88 @@ def test_missing_price_shows_error_without_saving(page):
     app.button(key="portfolio_submit").click().run()
     assert app.error[0].value == "請輸入買進價。"
     assert database.list_holdings(database.upsert_user("local_test", "test")) == []
+
+
+# ---------- 賣出：先進先出與已實現損益 ----------
+
+def sale(id, stock_id, price, shares, day="2026-01-06"):
+    return {"id": id, "stock_id": stock_id, "sale_price": price, "shares": shares, "sale_date": day}
+
+
+def test_sale_consumes_earliest_lots_first_and_records_realized_profit():
+    from portfolio import allocate_sales, realized_summary
+
+    buys = [lot(1, "2330", 100, 1000, "2026-01-02"), lot(2, "2330", 120, 1000, "2026-01-05")]
+    sales = [sale(1, "2330", 150, 1500)]
+    remaining, _ = allocate_sales(buys, sales)
+    assert remaining == {1: 0, 2: 500}
+
+    stocks = {"2330": ("2330 台積電", quotes("2330", [130]))}
+    row = realized_summary(buys, sales, stocks).iloc[0]
+    assert row["label"] == "2330 台積電"
+    assert row["cost"] == 1000 * 100 + 500 * 120
+    assert row["proceeds"] == 225_000
+    assert row["realized"] == 65_000
+    assert row["return_pct"] == pytest.approx(65_000 / 160_000 * 100)
+
+
+def test_holdings_show_remaining_shares_and_drop_fully_sold_lots():
+    buys = [lot(1, "2330", 100, 1000, "2026-01-02"), lot(2, "2330", 120, 1000, "2026-01-05")]
+    stocks = {"2330": ("2330 台積電", quotes("2330", [130]))}
+    summary = holding_summary(buys, stocks, [sale(1, "2330", 150, 1500)])
+    assert summary["id"].tolist() == [2]
+    assert summary.iloc[0]["shares"] == 500
+    assert summary.iloc[0]["cost"] == 60_000
+
+
+def test_sale_cannot_use_shares_bought_after_the_sale_date():
+    from portfolio import allocate_sales
+
+    buys = [lot(1, "2330", 100, 1000, "2026-01-02"), lot(2, "2330", 120, 1000, "2026-01-10")]
+    with pytest.raises(ValueError):
+        allocate_sales(buys, [sale(1, "2330", 150, 1500, "2026-01-06")])
+
+
+def test_sales_only_match_the_same_stock():
+    from portfolio import allocate_sales
+
+    with pytest.raises(ValueError):
+        allocate_sales([lot(1, "2317", 100, 1000)], [sale(1, "2330", 150, 500)])
+
+
+def test_logged_in_user_sells_and_sees_realized_profit(page):
+    database, app = page
+    user_id = database.upsert_user("local_test", "test")
+    database.add_holding(user_id, "2330", purchase_price=100, shares=2000, purchase_date="2026-01-02")
+    app.session_state[auth.TEST_SESSION_KEY] = True
+    app.run()
+    assert not app.exception
+
+    app.radio(key="portfolio_side").set_value("賣出").run()
+    app.number_input(key="portfolio_price").set_value(120.0)
+    app.number_input(key="portfolio_lots").set_value(0.5)
+    app.button(key="portfolio_submit").click().run()
+    assert not app.exception
+    assert not app.error
+
+    assert [(s["stock_id"], s["shares"], s["sale_price"]) for s in database.list_sales(user_id)] == [
+        ("2330", 500, 120.0)
+    ]
+    metrics = {metric.label: metric.value for metric in app.metric}
+    assert metrics["已實現損益（元）"] == "+10,000"
+    assert metrics["總成本（元）"] == "150,000"  # 剩 1.5 張 × 100
+    assert app.dataframe[-1].value.columns[-1] == "刪除"  # 賣出紀錄表
+
+
+def test_selling_more_than_held_shows_error_without_saving(page):
+    database, app = page
+    user_id = database.upsert_user("local_test", "test")
+    database.add_holding(user_id, "2330", purchase_price=100, shares=1000, purchase_date="2026-01-02")
+    app.session_state[auth.TEST_SESSION_KEY] = True
+    app.run()
+    app.radio(key="portfolio_side").set_value("賣出").run()
+    app.number_input(key="portfolio_price").set_value(120.0)
+    app.number_input(key="portfolio_lots").set_value(2.0)
+    app.button(key="portfolio_submit").click().run()
+    assert app.error[0].value == "賣出張數超過賣出日當時的持股。"
+    assert database.list_sales(user_id) == []

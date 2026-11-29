@@ -56,6 +56,24 @@ def _date(value) -> str:
     return date.fromisoformat(text).isoformat()
 
 
+def _sales_covered(connection: sqlite3.Connection, user_id: int, stock_id: str) -> bool:
+    """依日期順序檢查：每筆賣出都不超過當日（含）之前買進、尚未賣出的股數。"""
+    buys = connection.execute(
+        "SELECT purchase_date, shares FROM holdings WHERE user_id = ? AND stock_id = ?",
+        (user_id, stock_id),
+    ).fetchall()
+    sold = 0
+    for sale_date, shares in connection.execute(
+        "SELECT sale_date, shares FROM sales WHERE user_id = ? AND stock_id = ? ORDER BY sale_date, id",
+        (user_id, stock_id),
+    ):
+        bought = sum(lot_shares for bought_date, lot_shares in buys if bought_date <= sale_date)
+        sold += shares
+        if sold > bought:
+            return False
+    return True
+
+
 def _stock_id(value) -> str:
     value = str(value).strip()
     if not re.fullmatch(r"[0-9A-Za-z]{4,10}", value):
@@ -168,6 +186,15 @@ class StockDatabase:
                     purchase_date TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS holdings_by_user ON holdings(user_id);
+                CREATE TABLE IF NOT EXISTS sales (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    stock_id TEXT NOT NULL,
+                    sale_price REAL NOT NULL CHECK(sale_price > 0),
+                    shares INTEGER NOT NULL CHECK(shares > 0),
+                    sale_date TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS sales_by_user ON sales(user_id);
                 CREATE TABLE IF NOT EXISTS alerts (
                     id INTEGER PRIMARY KEY,
                     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -262,11 +289,19 @@ class StockDatabase:
             return result.lastrowid
 
     def remove_holding(self, user_id: int, holding_id: int) -> bool:
+        """刪除一筆買進；若已有賣出紀錄依賴這筆買進，拒絕刪除並保留資料。"""
         with self.connect() as connection:
-            result = connection.execute(
+            found = connection.execute(
+                "SELECT stock_id FROM holdings WHERE user_id = ? AND id = ?", (user_id, holding_id)
+            ).fetchone()
+            if found is None:
+                return False
+            connection.execute(
                 "DELETE FROM holdings WHERE user_id = ? AND id = ?", (user_id, holding_id)
             )
-            return result.rowcount == 1
+            if not _sales_covered(connection, user_id, found[0]):
+                raise ValueError("這筆買進已有對應的賣出紀錄，請先刪除相關的賣出紀錄。")
+            return True
 
     def list_holdings(self, user_id: int) -> list[dict]:
         with self.connect() as connection:
@@ -274,6 +309,41 @@ class StockDatabase:
             rows = connection.execute("""
                 SELECT id, stock_id, purchase_price, shares, purchase_date
                 FROM holdings WHERE user_id = ? ORDER BY purchase_date, id
+            """, (user_id,))
+            return [dict(row) for row in rows]
+
+    def add_sale(
+        self, user_id: int, stock_id: str, *, sale_price: float, shares: int, sale_date: date | str,
+    ) -> int:
+        """記錄一筆賣出；賣出股數不可超過該日（含）之前買進、尚未賣出的股數。"""
+        if (isinstance(sale_price, bool) or not isinstance(sale_price, (int, float))
+                or not math.isfinite(sale_price) or sale_price <= 0):
+            raise ValueError("賣出價必須是有限的正數")
+        if type(shares) is not int or not 0 < shares <= 2**63 - 1:
+            raise ValueError("股數必須是正整數")
+        stock_id = _stock_id(stock_id)
+        with self.connect() as connection:
+            result = connection.execute("""
+                INSERT INTO sales(user_id, stock_id, sale_price, shares, sale_date)
+                VALUES (?, ?, ?, ?, ?)
+            """, (user_id, stock_id, float(sale_price), shares, _date(sale_date)))
+            if not _sales_covered(connection, user_id, stock_id):
+                raise ValueError("賣出張數超過賣出日當時的持股。")
+            return result.lastrowid
+
+    def remove_sale(self, user_id: int, sale_id: int) -> bool:
+        with self.connect() as connection:
+            result = connection.execute(
+                "DELETE FROM sales WHERE user_id = ? AND id = ?", (user_id, sale_id)
+            )
+            return result.rowcount == 1
+
+    def list_sales(self, user_id: int) -> list[dict]:
+        with self.connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute("""
+                SELECT id, stock_id, sale_price, shares, sale_date
+                FROM sales WHERE user_id = ? ORDER BY sale_date, id
             """, (user_id,))
             return [dict(row) for row in rows]
 

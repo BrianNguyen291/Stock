@@ -209,3 +209,48 @@ def test_local_restart_and_replaced_deployment_preserve_database(tmp_path, monke
         str(path), str(len(before)),
     ], check=True, cwd=deployment, capture_output=True)
     pd.testing.assert_frame_equal(before, StockDatabase(path).query_prices("2327"))
+
+
+def test_sales_are_validated_against_holdings_and_isolated(database):
+    a = database.upsert_user("google", "subject-a")
+    b = database.upsert_user("google", "subject-b")
+    buy = database.add_holding(a, "2330", purchase_price=100, shares=1000, purchase_date="2026-01-02")
+
+    with pytest.raises(ValueError):
+        database.add_sale(a, "2330", sale_price=120, shares=1001, sale_date="2026-01-05")
+    with pytest.raises(ValueError):
+        database.add_sale(a, "2330", sale_price=120, shares=500, sale_date="2026-01-01")
+    with pytest.raises(ValueError):
+        database.add_sale(b, "2330", sale_price=120, shares=500, sale_date="2026-01-05")
+    assert database.list_sales(a) == []
+
+    sold = database.add_sale(a, "2330", sale_price=120, shares=600, sale_date="2026-01-05")
+    with pytest.raises(ValueError):
+        database.add_sale(a, "2330", sale_price=120, shares=500, sale_date="2026-01-06")
+    assert database.list_sales(a) == [
+        {"id": sold, "stock_id": "2330", "sale_price": 120.0, "shares": 600, "sale_date": "2026-01-05"}
+    ]
+    assert database.list_sales(b) == []
+    assert not database.remove_sale(b, sold)
+
+
+def test_buy_used_by_a_sale_cannot_be_removed_until_the_sale_is(database):
+    user = database.upsert_user("google", "subject-a")
+    buy = database.add_holding(user, "2330", purchase_price=100, shares=1000, purchase_date="2026-01-02")
+    sold = database.add_sale(user, "2330", sale_price=120, shares=600, sale_date="2026-01-05")
+
+    with pytest.raises(ValueError):
+        database.remove_holding(user, buy)
+    assert [lot["id"] for lot in database.list_holdings(user)] == [buy]
+
+    assert database.remove_sale(user, sold)
+    assert database.remove_holding(user, buy)
+    assert database.list_holdings(user) == []
+
+
+@pytest.mark.parametrize("price", [0, -1, float("nan"), float("inf"), True])
+def test_invalid_sale_price_is_rejected(database, price):
+    user = database.upsert_user("google", "subject-a")
+    database.add_holding(user, "2330", purchase_price=100, shares=1000, purchase_date="2026-01-02")
+    with pytest.raises(ValueError):
+        database.add_sale(user, "2330", sale_price=price, shares=100, sale_date="2026-01-05")

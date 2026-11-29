@@ -1,7 +1,8 @@
-"""持股損益：記錄買進成本，依最新收盤價計算未實現損益、報酬率與持股比重。
+"""持股損益：記錄買進與賣出，計算未實現損益、已實現損益、報酬率與持股比重。
 
-損益以資料庫中最新一個交易日的收盤價（未還原）計算，未計手續費、證交稅與股利。
-持股存在登入者自己的 holdings 資料表；資料庫以「股」為單位，畫面以「張」輸入（1 張 = 1000 股）。
+未實現損益以資料庫中最新一個交易日的收盤價（未還原）計算；已實現損益以賣出價計算。
+兩者都未計手續費、證交稅與股利。賣出依「先進先出」對應到同一檔股票最早的買進紀錄。
+買進存在 holdings、賣出存在 sales 資料表；資料庫以「股」為單位，畫面以「張」輸入（1 張 = 1000 股）。
 """
 
 from __future__ import annotations
@@ -28,6 +29,10 @@ UP_COLOR, DOWN_COLOR = "#e5484d", "#12a594"  # 與首頁一致：台股漲紅跌
 SUMMARY_COLUMNS = (
     "id", "stock_id", "label", "purchase_date", "purchase_price", "shares", "cost",
     "latest_close", "quote_date", "market_value", "unrealized", "return_pct",
+)
+REALIZED_COLUMNS = (
+    "id", "stock_id", "label", "sale_date", "sale_price", "shares", "cost", "proceeds",
+    "realized", "return_pct",
 )
 
 
@@ -56,19 +61,66 @@ def latest_row(frame: pd.DataFrame | None) -> pd.Series | None:
     return None if priced.empty else priced.iloc[-1]
 
 
-def holding_summary(holdings: list[dict], stocks_by_id: dict[str, tuple[str, pd.DataFrame]]) -> pd.DataFrame:
-    """每筆買進一列；查不到行情的持股，市值與損益為 NaN（不當成 0）。"""
+def allocate_sales(holdings: list[dict], sales: list[dict]) -> tuple[dict[int, int], list[dict]]:
+    """先進先出：每筆賣出依序扣掉同一檔股票最早、且在賣出日（含）之前買進的股數。
+
+    回傳 (每筆買進剩餘股數, 每筆賣出對應的買進成本)；賣出超過持股時拋出 ValueError。
+    """
+    remaining = {lot["id"]: lot["shares"] for lot in holdings}
+    lots = sorted(holdings, key=lambda lot: (str(lot["purchase_date"]), lot["id"]))
+    matched = []
+    for sale in sorted(sales, key=lambda sale: (str(sale["sale_date"]), sale["id"])):
+        need, cost = sale["shares"], 0.0
+        for lot in lots:
+            if need == 0:
+                break
+            if lot["stock_id"] != sale["stock_id"] or str(lot["purchase_date"]) > str(sale["sale_date"]):
+                continue
+            used = min(need, remaining[lot["id"]])
+            remaining[lot["id"]] -= used
+            cost += used * lot["purchase_price"]
+            need -= used
+        if need:
+            raise ValueError(f'{sale["stock_id"]} 的賣出張數超過當時的持股')
+        matched.append({**sale, "cost": cost})
+    return remaining, matched
+
+
+def realized_summary(holdings: list[dict], sales: list[dict],
+                     stocks_by_id: dict[str, tuple[str, pd.DataFrame]]) -> pd.DataFrame:
+    """每筆賣出一列：成本為先進先出對應的買進金額，已實現損益 = 賣出金額 − 成本。"""
+    _, matched = allocate_sales(holdings, sales)
+    rows = []
+    for sale in matched:
+        proceeds = sale["sale_price"] * sale["shares"]
+        rows.append({
+            "id": sale["id"], "stock_id": sale["stock_id"],
+            "label": stocks_by_id.get(sale["stock_id"], (sale["stock_id"], None))[0],
+            "sale_date": sale["sale_date"], "sale_price": sale["sale_price"], "shares": sale["shares"],
+            "cost": sale["cost"], "proceeds": proceeds, "realized": proceeds - sale["cost"],
+            "return_pct": (proceeds - sale["cost"]) / sale["cost"] * 100,
+        })
+    return pd.DataFrame(rows, columns=REALIZED_COLUMNS)
+
+
+def holding_summary(holdings: list[dict], stocks_by_id: dict[str, tuple[str, pd.DataFrame]],
+                    sales: list[dict] = ()) -> pd.DataFrame:
+    """每筆仍有剩餘股數的買進一列；查不到行情的持股，市值與損益為 NaN（不當成 0）。"""
+    remaining, _ = allocate_sales(holdings, list(sales))
     rows = []
     for lot in holdings:
+        shares = remaining[lot["id"]]
+        if shares == 0:
+            continue
         label, frame = stocks_by_id.get(lot["stock_id"], (lot["stock_id"], None))
         quote = latest_row(frame)
         close = float(quote["close"]) if quote is not None else math.nan
-        cost = lot["purchase_price"] * lot["shares"]
-        value = close * lot["shares"]
+        cost = lot["purchase_price"] * shares
+        value = close * shares
         rows.append({
             "id": lot["id"], "stock_id": lot["stock_id"], "label": label,
             "purchase_date": lot["purchase_date"], "purchase_price": lot["purchase_price"],
-            "shares": lot["shares"], "cost": cost, "latest_close": close,
+            "shares": shares, "cost": cost, "latest_close": close,
             "quote_date": pd.Timestamp(quote["date"]).date() if quote is not None else None,
             "market_value": value, "unrealized": value - cost,
             "return_pct": (value - cost) / cost * 100,
@@ -154,36 +206,48 @@ def _pnl_color(value) -> str:
     return f"color: {UP_COLOR if value > 0 else DOWN_COLOR}"
 
 
-def _render_add_form(database: StockDatabase, user_id: int, stock_labels: list[str]) -> None:
+def _render_add_form(database: StockDatabase, user_id: int, stock_labels: list[str],
+                     held_labels: list[str]) -> None:
+    side = st.radio("交易類型", ["買進", "賣出"], horizontal=True, key="portfolio_side")
+    selling = side == "賣出"
+    if selling and not held_labels:
+        st.info("目前沒有持股可賣出，請先記錄買進。")
+        return
     with st.form("portfolio_add", clear_on_submit=True, border=True):
-        st.markdown("**新增持股**")
+        st.markdown("**記錄賣出**" if selling else "**新增持股**")
         stock_col, price_col, lots_col, date_col = st.columns([2, 1, 1, 1])
-        label = stock_col.selectbox("股票", stock_labels, key="portfolio_stock")
-        price = price_col.number_input("買進價（元）", min_value=0.01, value=None, step=0.5,
+        label = stock_col.selectbox("股票", held_labels if selling else stock_labels,
+                                    key="portfolio_stock_sell" if selling else "portfolio_stock")
+        price = price_col.number_input(f"{side}價（元）", min_value=0.01, value=None, step=0.5,
                                        format="%.2f", key="portfolio_price")
         lots = lots_col.number_input("張數", min_value=0.001, value=1.0, step=1.0,
                                      format="%.3f", key="portfolio_lots",
                                      help="1 張 = 1000 股；零股請輸入小數，例如 0.25 張 = 250 股")
-        bought = date_col.date_input("買進日期", value=date.today(), max_value=date.today(),
+        traded = date_col.date_input(f"{side}日期", value=date.today(), max_value=date.today(),
                                      key="portfolio_date")
-        submitted = st.form_submit_button("加入持股", type="primary", key="portfolio_submit")
+        submitted = st.form_submit_button("記錄賣出" if selling else "加入持股", type="primary",
+                                          key="portfolio_submit")
     if not submitted:
         return
     if not label:
         st.error("請選擇股票。")
         return
     if price is None:
-        st.error("請輸入買進價。")
+        st.error(f"請輸入{side}價。")
         return
+    stock_id = label.split(" ", 1)[0]
     try:
         shares = lots_to_shares(lots)
-        database.add_holding(user_id, label.split(" ", 1)[0], purchase_price=float(price),
-                             shares=shares, purchase_date=bought)
+        if selling:
+            database.add_sale(user_id, stock_id, sale_price=float(price), shares=shares, sale_date=traded)
+        else:
+            database.add_holding(user_id, stock_id, purchase_price=float(price),
+                                 shares=shares, purchase_date=traded)
     except ValueError as exc:
         st.error(str(exc))
         return
     except (OSError, sqlite3.Error):
-        st.error("持股儲存失敗，請稍後再試。")
+        st.error(f"{side}紀錄儲存失敗，請稍後再試。")
         return
 
 
@@ -193,17 +257,30 @@ def _remove_selected(database: StockDatabase, user_id: int, holding_ids: list[in
         return
     try:
         database.remove_holding(user_id, holding_ids[click["row"]])
+    except ValueError as exc:
+        st.session_state["portfolio_remove_error"] = str(exc)
+    except (OSError, sqlite3.Error):
+        st.session_state["portfolio_remove_error"] = "持股刪除失敗，請稍後再試。"
+
+
+def _remove_selected_sale(database: StockDatabase, user_id: int, sale_ids: list[int]) -> None:
+    click = st.session_state.get("portfolio_sale_remove_click")
+    if click is None:
+        return
+    try:
+        database.remove_sale(user_id, sale_ids[click["row"]])
     except (OSError, sqlite3.Error, ValueError):
-        st.error("持股刪除失敗，請稍後再試。")
+        st.session_state["portfolio_remove_error"] = "賣出紀錄刪除失敗，請稍後再試。"
 
 
-def _render_totals(summary: pd.DataFrame) -> None:
-    if summary.empty:
+def _render_totals(summary: pd.DataFrame, realized: pd.DataFrame) -> None:
+    if summary.empty and realized.empty:
         st.info("尚未記錄持股，請在下方輸入買進價、張數與日期。")
         return
     totals = portfolio_totals(summary)
     cards = st.container(key="dashboard_summary")
-    cost_col, value_col, pnl_col, return_col = cards.columns(4)
+    cost_col, value_col, pnl_col, return_col, realized_col = cards.columns(5)
+    realized_col.metric("已實現損益（元）", f'{realized["realized"].sum():+,.0f}')
     cost_col.metric("總成本（元）", _money(totals["cost"]))
     value_col.metric("目前市值（元）", _money(totals["market_value"]))
     # delta_color="inverse"：正數顯示紅色，符合台股漲紅跌綠。
@@ -245,7 +322,7 @@ def _render_overview(summary: pd.DataFrame, database: StockDatabase, user_id: in
             ),
         },
     )
-    st.caption("損益以最新收盤價（未還原）計算，未計手續費、證交稅與股利。")
+    st.caption("張數為扣除賣出後的剩餘張數；損益以最新收盤價（未還原）計算，未計手續費、證交稅與股利。")
 
     weights = position_weights(summary)
     if weights.empty:
@@ -261,6 +338,38 @@ def _render_overview(summary: pd.DataFrame, database: StockDatabase, user_id: in
     )
 
 
+def _render_sales(realized: pd.DataFrame, database: StockDatabase, user_id: int) -> None:
+    if realized.empty:
+        return
+    st.markdown("**賣出紀錄（已實現損益）**")
+    table = pd.DataFrame({
+        "股票": realized["label"],
+        "賣出日期": realized["sale_date"],
+        "賣出價": realized["sale_price"],
+        "張數": realized["shares"] / LOT_SIZE,
+        "成本（元）": realized["cost"],
+        "賣出金額（元）": realized["proceeds"],
+        "已實現損益（元）": realized["realized"],
+        "報酬率（%）": realized["return_pct"],
+        "刪除": ["刪除"] * len(realized),
+    })
+    styled = table.style.format({
+        "賣出價": "{:,.2f}", "張數": "{:,.3f}", "成本（元）": "{:,.0f}", "賣出金額（元）": "{:,.0f}",
+        "已實現損益（元）": "{:+,.0f}", "報酬率（%）": "{:+.2f}",
+    }, na_rep="-").map(_pnl_color, subset=["已實現損益（元）", "報酬率（%）"])
+    st.dataframe(
+        styled, hide_index=True, use_container_width=True,
+        column_config={
+            "刪除": st.column_config.ButtonColumn(
+                "刪除", width="small", type="secondary",
+                key="portfolio_sale_remove_click", on_click=_remove_selected_sale,
+                args=(database, user_id, realized["id"].tolist()),
+            ),
+        },
+    )
+    st.caption("賣出依先進先出對應最早的買進紀錄計算成本；未計手續費與證交稅。")
+
+
 def render_portfolio(stocks: dict[str, pd.DataFrame], navigate=None, *, database: StockDatabase | None = None) -> None:
     """持股損益頁。stocks 為 app 已載入的「代號 名稱」→ 行情（含技術指標）。"""
     st.subheader(PAGE_NAME)
@@ -271,16 +380,30 @@ def render_portfolio(stocks: dict[str, pd.DataFrame], navigate=None, *, database
     by_id = frames_by_stock_id(stocks)
     stock_labels = [label for label, frame in stocks.items() if not frame.empty]
 
+    def load():
+        holdings, sales = database.list_holdings(user_id), database.list_sales(user_id)
+        return (holding_summary(holdings, by_id, sales), realized_summary(holdings, sales, by_id))
+
     totals_area = st.container()
+    removal_error = st.session_state.pop("portfolio_remove_error", None)
+    if removal_error:
+        st.error(removal_error)
+    try:
+        summary, realized = load()
+    except (OSError, sqlite3.Error, ValueError):
+        st.error("目前無法讀取持股，請稍後再試。")
+        return
+    held_labels = list(dict.fromkeys(summary["label"]))
     if stock_labels:
-        _render_add_form(database, user_id, stock_labels)
+        _render_add_form(database, user_id, stock_labels, held_labels)
     else:
         st.warning("目前沒有可選擇的股票行情，請先用上方搜尋框查詢股票。")
     try:
-        summary = holding_summary(database.list_holdings(user_id), by_id)
-    except (OSError, sqlite3.Error):
+        summary, realized = load()  # 重新讀取，表單剛送出的紀錄立即反映
+    except (OSError, sqlite3.Error, ValueError):
         st.error("目前無法讀取持股，請稍後再試。")
         return
     with totals_area:
-        _render_totals(summary)
+        _render_totals(summary, realized)
     _render_overview(summary, database, user_id)
+    _render_sales(realized, database, user_id)
