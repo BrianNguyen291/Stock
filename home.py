@@ -1,7 +1,9 @@
 """Landing and account pages for the stock dashboard."""
 
 from base64 import b64encode
+from datetime import datetime
 from html import escape
+import re
 import sqlite3
 
 import streamlit as st
@@ -10,6 +12,7 @@ import requests
 from auth import current_identity, render_auth, render_logout
 from database import StockDatabase
 from market_map import render_market_map
+from notifications import render_notification_bell
 
 
 # 全站共用的設計語彙：膠囊按鈕、大圓角卡片；儀表板白底，首頁與登入頁在下方改用黑底。
@@ -25,6 +28,7 @@ DESIGN_TOKENS = """
   --up: #e5484d;
   --down: #12a594;
 }
+[data-testid="InputInstructions"] { display: none; }
 """
 
 PAGE_STYLE = f"""
@@ -114,6 +118,10 @@ PAGE_STYLE = f"""
 }}
 .st-key-market_profile [data-testid="stPopoverButton"] {{
   width: 2.5rem; height: 2.5rem; padding: 0; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+}}
+.st-key-market_profile [data-testid="stPopoverButton"] > div {{
+  margin: 0; gap: 0; max-width: 100%; justify-content: center;
 }}
 .st-key-market_profile [data-testid="stPopoverButton"] [data-testid="stMarkdownContainer"] {{
   position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
@@ -291,13 +299,27 @@ body:has(.st-key-market_shell) [role="option"]:is(:hover, [data-focused]) {{ bac
 .section-title {{ margin: 0 0 1rem .15rem; }}
 .section-title h2 {{ color: var(--ink); font-size: 1.5rem; font-weight: 500; letter-spacing: -.02em; padding: 0; margin: 0; }}
 .section-title p {{ color: var(--dim); font-size: .9rem; margin: .25rem 0 0; }}
-.st-key-market_cards [data-testid="stHorizontalBlock"] {{ gap: .75rem; }}
+.st-key-market_cards [data-testid="stHorizontalBlock"] {{
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem;
+}}
+.st-key-market_cards [data-testid="stColumn"],
+.st-key-market_cards [data-testid="stElementContainer"]:has(.stock-card),
+.st-key-market_cards [data-testid="stHtml"]:has(.stock-card) {{
+  width: 100%; min-width: 0; box-sizing: border-box;
+}}
+@media (max-width: 640px) {{
+  .st-key-market_cards [data-testid="stHorizontalBlock"] {{ grid-template-columns: minmax(0, 1fr); }}
+}}
 [class*="st-key-market_card_"] {{
   background: var(--surface); border-radius: 24px; padding: 1.1rem; gap: .7rem;
+  box-sizing: border-box; height: calc(13rem + 56px); width: 100%;
   transition: background .2s ease;
 }}
 [class*="st-key-market_card_"]:hover {{ background: var(--surface-hover); }}
-.stock-card {{ background: #000; border-radius: 16px; padding: 1rem 1.1rem .8rem; }}
+.stock-card {{
+  box-sizing: border-box; height: calc(7.1rem + 56px);
+  background: #000; border-radius: 16px; padding: 1rem 1.1rem .8rem;
+}}
 .stock-card-head {{ display: flex; justify-content: space-between; gap: .5rem; color: var(--dim); font-size: .84rem; }}
 .stock-card-price {{
   display: flex; align-items: baseline; gap: .55rem; margin-top: .35rem; color: var(--ink);
@@ -406,7 +428,7 @@ def _profile_details(identity, navigate=None):
 
 def _header(navigate, *, back=False):
     with st.container(key="market_header"):
-        brand, links, action = st.columns([1, 2, 1], vertical_alignment="center")
+        brand, links, action, notifications = st.columns([1, 2, 1, .35], vertical_alignment="center")
         brand.html("""
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">⌁</span>
@@ -426,6 +448,8 @@ def _header(navigate, *, back=False):
                         _profile_details(identity, navigate)
             else:
                 st.button("登入", on_click=navigate, args=("登入",))
+        with notifications:
+            render_notification_bell()
 
 
 def _render_ticker(quotes):
@@ -467,29 +491,82 @@ def _sparkline(closes, color):
     return f'<div class="stock-spark" style="background-image:url(data:image/svg+xml;base64,{source})"></div>'
 
 
-def _render_cards(quotes, navigate):
-    if not quotes:
-        return
+@st.cache_data(ttl=900, show_spinner=False)
+def _market_focus():
+    response = requests.get(
+        "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
+        params={"response": "json", "type": "ALLBUT0999"}, timeout=8,
+    )
+    response.raise_for_status()
+    report = response.json()
+    date = datetime.strptime(report["date"], "%Y%m%d")
+    index_quote = None
+    stocks = []
+    for table in report["tables"]:
+        fields = table.get("fields", [])
+        for cells in table.get("data", []):
+            row = dict(zip(fields, cells))
+            if row.get("指數") == "發行量加權股價指數":
+                index_quote = ("TAIEX 台灣加權指數", float(row["收盤指數"].replace(",", "")),
+                               float(row["漲跌百分比(%)"]), date)
+            code = row.get("證券代號", "")
+            if not re.fullmatch(r"[1-9][0-9]{3}", code):
+                continue
+            try:
+                volume = int(row["成交股數"].replace(",", ""))
+                close = float(row["收盤價"].replace(",", ""))
+            except ValueError:
+                continue
+            if volume <= 0 or close <= 0:
+                continue
+            sign = re.sub(r"<[^>]+>", "", row["漲跌(+/-)"]).strip()
+            change = None
+            if sign in ("+", "-", ""):
+                try:
+                    diff = float(row["漲跌價差"].replace(",", "")) * (-1 if sign == "-" else 1)
+                except ValueError:
+                    pass
+                else:
+                    if close > diff:
+                        change = diff / (close - diff) * 100
+            stocks.append((volume, code, (f"{code} {row['證券名稱']}", close, change, date)))
+    if index_quote is None or not stocks:
+        raise ValueError("Missing market summary")
+    stocks.sort(key=lambda item: (-item[0], item[1]))
+    return [index_quote, *(item[2] for item in stocks[:5])]
+
+
+def _render_cards(quotes, queue_search):
     colors = {"up": "#ff6b73", "down": "#3ddbb8", "flat": "#a3a4aa"}
     with st.container(key="market_cards"):
         st.html(
             '<div class="section-title"><h2>市場焦點</h2>'
-            '<p>近 60 個交易日走勢與最近交易日收盤。</p></div>'
+            '<p>台灣加權指數與最近交易日成交量前五名上市個股。</p></div>'
         )
-        columns = st.columns(3)
-        for index, (label, close, change, trade_date, closes) in enumerate(quotes):
+        try:
+            focus = _market_focus()
+        except (requests.RequestException, KeyError, ValueError):
+            st.caption("暫時無法取得證交所市場行情。")
+            return
+        history = {(label, date.date()): closes for label, _, _, date, closes in quotes}
+        for index, (label, close, change, trade_date) in enumerate(focus):
+            if index % 3 == 0:
+                columns = st.columns(3)
+            closes = history.get((label, trade_date.date()), [])
             code, _, name = label.partition(" ")
-            direction = _direction(change)
+            direction = _direction(change) if change is not None else "flat"
+            change_text = f"{change:+.2f}%" if change is not None else "—"
             with columns[index % 3].container(key=f"market_card_{code}"):
                 st.html(
                     '<div class="stock-card"><div class="stock-card-head">'
                     f'<span>{escape(name or code)} · {escape(code)}</span>'
                     f'<span>{trade_date:%m/%d}</span></div>'
                     f'<div class="stock-card-price">{close:,.2f}'
-                    f'<span class="{direction}">{change:+.2f}%</span></div>'
+                    f'<span class="{direction}">{change_text}</span></div>'
                     f'{_sparkline(closes, colors[direction])}</div>'
                 )
-                st.button("查看個股 →", on_click=navigate, args=("個股儀表板", label), key=f"market_open_{code}")
+                if code != "TAIEX":
+                    st.button("查看個股 →", on_click=queue_search, args=(code,), key=f"market_open_{code}")
 
 
 def render_home(stock_labels, quotes, navigate):
@@ -588,7 +665,7 @@ def render_home(stock_labels, quotes, navigate):
                         for column, label in zip(st.columns(len(shortcuts)), shortcuts):
                             column.button(label, on_click=navigate, args=("個股儀表板", label))
         _render_ticker(quotes)
-        _render_cards(quotes, navigate)
+        _render_cards(quotes, queue_search)
 
 
 def render_login(navigate):
