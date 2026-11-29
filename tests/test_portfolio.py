@@ -162,7 +162,7 @@ def test_logged_in_user_adds_holding_and_sees_profit(page, monkeypatch):
     assert not any(select.label == "刪除持股" for select in app.selectbox)
     import portfolio
 
-    holding_ids = [holding["id"] for holding in database.list_holdings(user_id)]
+    holding_ids = [("買進", holding["id"]) for holding in database.list_holdings(user_id)]
     with monkeypatch.context() as callback_context:
         callback_context.setattr(portfolio.st, "session_state", {"portfolio_remove_click": {"row": 0}})
         portfolio._remove_selected(database, user_id, holding_ids)
@@ -249,7 +249,9 @@ def test_logged_in_user_sells_and_sees_realized_profit(page):
     metrics = {metric.label: metric.value for metric in app.metric}
     assert metrics["已實現損益（元）"] == "+10,000"
     assert metrics["總成本（元）"] == "150,000"  # 剩 1.5 張 × 100
-    assert app.dataframe[-1].value.columns[-1] == "刪除"  # 賣出紀錄表
+    records = app.dataframe[0].value  # 買賣合併紀錄表
+    assert records.columns[-1] == "刪除"
+    assert records["類型"].tolist() == ["買進", "賣出"]
 
 
 def test_selling_more_than_held_shows_error_without_saving(page):
@@ -264,3 +266,47 @@ def test_selling_more_than_held_shows_error_without_saving(page):
     app.button(key="portfolio_submit").click().run()
     assert app.error[0].value == "賣出張數超過賣出日當時的持股。"
     assert database.list_sales(user_id) == []
+
+
+def test_trade_records_merge_buys_and_sells_in_date_order():
+    from portfolio import trade_records
+
+    buys = [lot(1, "2330", 100, 1000, "2026-01-02"), lot(2, "2330", 120, 1000, "2026-01-08")]
+    sales = [sale(1, "2330", 150, 1000, "2026-01-06")]
+    stocks = {"2330": ("2330 台積電", quotes("2330", [130]))}
+    records = trade_records(buys, sales, stocks)
+    assert list(zip(records["kind"], records["id"])) == [("買進", 1), ("賣出", 1), ("買進", 2)]
+
+    sold_out, sell, open_lot = records.to_dict("records")
+    assert sold_out["remaining_lots"] == 0 and math.isnan(sold_out["pnl"])  # 已全部賣出
+    assert sell["amount"] == 150_000 and sell["pnl"] == 50_000 and math.isnan(sell["remaining_lots"])
+    assert open_lot["remaining_lots"] == 1 and open_lot["pnl"] == 10_000
+
+
+def test_record_filter_and_deleting_a_sell_row(page):
+    import portfolio
+
+    database, app = page
+    user_id = database.upsert_user("local_test", "test")
+    buy = database.add_holding(user_id, "2330", purchase_price=100, shares=2000, purchase_date="2026-01-02")
+    sold = database.add_sale(user_id, "2330", sale_price=120, shares=500, sale_date="2026-01-05")
+    app.session_state[auth.TEST_SESSION_KEY] = True
+    app.run()
+
+    app.radio(key="portfolio_filter").set_value("賣出").run()
+    assert app.dataframe[0].value["類型"].tolist() == ["賣出"]
+    app.radio(key="portfolio_filter").set_value("買進").run()
+    assert app.dataframe[0].value["類型"].tolist() == ["買進"]
+
+    state = {"portfolio_remove_click": {"row": 0}}
+    portfolio_st = portfolio.st
+    original = portfolio_st.session_state
+    try:
+        portfolio.st.session_state = state
+        portfolio._remove_selected(database, user_id, [("買進", buy)])  # 有賣出依賴，不可刪
+        assert "請先刪除相關的賣出紀錄" in state["portfolio_remove_error"]
+        portfolio._remove_selected(database, user_id, [("賣出", sold)])
+    finally:
+        portfolio.st.session_state = original
+    assert database.list_sales(user_id) == []
+    assert [h["id"] for h in database.list_holdings(user_id)] == [buy]
