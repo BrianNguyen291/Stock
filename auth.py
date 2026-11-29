@@ -54,7 +54,6 @@ def current_user_id() -> int | None:
 
 def _render_test_login(on_success) -> None:
     with st.form("local_test_login", clear_on_submit=True):
-        st.caption("測試帳號登入")
         username = st.text_input("帳號")
         password = st.text_input("密碼", type="password")
         submitted = st.form_submit_button("登入測試帳號")

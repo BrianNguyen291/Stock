@@ -640,7 +640,6 @@ def render_home(stock_labels, quotes, navigate):
                     if candidates:
                         # No st.empty() or on-the-fly container clearing.
                         with st.container(key="market_suggestions", height=265, border=False):
-                            st.caption("相關股票／ETF · 點選後直接查詢")
                             for item in candidates:
                                 code = item["stock_id"]
                                 label = f'{code}　{item["stock_name"]}'

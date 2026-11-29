@@ -181,4 +181,3 @@ def render_alerts(stocks: dict[str, pd.DataFrame], navigate=None, *, database: S
             ),
         },
     )
-    st.caption("以最新交易日的收盤價與成交量判斷；等於門檻不算觸發。")

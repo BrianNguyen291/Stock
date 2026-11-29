@@ -754,7 +754,6 @@ def render_stock_lookup(navigate=None, available_stock_labels: list[str] | None 
                     st.caption("相關搜尋暫時無法載入，仍可使用股票代號查詢。")
                 if suggestions:
                     with st.container(key="lookup_suggestions", height=244, border=False):
-                        st.caption("相關股票／ETF・點選後直接前往個股儀表板")
                         for item in suggestions:
                             st.button(
                                 f'{item["stock_id"]}　{item["stock_name"]}',
@@ -781,7 +780,6 @@ def render_stock_lookup(navigate=None, available_stock_labels: list[str] | None 
                     use_container_width=True,
                     on_click=_lookup_submit_request,
                 )
-            st.caption("資料來源：臺灣證券交易所 TWSE（盤後日交易資料，非即時報價）。")
             error = st.session_state.pop("lookup_search_error", None)
             if error:
                 st.error(error)

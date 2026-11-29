@@ -113,7 +113,6 @@ def render_watchlist_sidebar(
         if user_id is not None:
             if favorite_ids:
                 st.markdown(f"### 我的最愛清單（{len(favorite_ids)} 檔）")
-                st.caption("新增或移除後，清單與股票選單會立即重新排序")
                 for favorite_id in favorite_ids:
                     favorite_label = next(
                         (
@@ -172,7 +171,6 @@ def render_watchlist_sidebar(
                             st.line_chart(closes, height=70, use_container_width=True)
             else:
                 st.markdown("### 我的最愛清單（0 檔）")
-                st.caption("在個股頁按「加入最愛」即可建立清單")
         else:
             st.markdown("### 我的最愛清單")
             st.caption("登入後可使用個人化自選股")
@@ -225,7 +223,6 @@ def render_watchlist_page(
         st.button("前往登入", type="primary", on_click=navigate, args=("登入",))
         return
 
-    st.caption(f"目前共收藏 {len(favorite_ids)} 檔股票")
     if not favorite_ids:
         st.info("目前還沒有加入任何最愛股票，請在個股頁點「☆ 加入最愛」。")
         st.button(
