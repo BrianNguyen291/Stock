@@ -39,6 +39,25 @@ RANKING_METRICS = {
 DEFAULT_RANKING_METRIC = "區間報酬率(%)"
 
 
+def watchlist_merge_button_label(
+    selected_labels: list[str],
+    favorite_ids: list[str],
+    *,
+    logged_in: bool,
+) -> str:
+    """依目前比較選取與最愛清單，回傳空星／亮星按鈕文字。"""
+    if not logged_in:
+        return "☆ 載入並合併到我的最愛"
+    selected_ids = {
+        label.split(" ", 1)[0]
+        for label in selected_labels
+    }
+    favorite_set = set(favorite_ids)
+    if selected_ids and selected_ids.issubset(favorite_set):
+        return "⭐ 已加入我的最愛"
+    return "☆ 載入並合併到我的最愛"
+
+
 def filter_period(data: pd.DataFrame, start=None, end=None) -> pd.DataFrame:
     """取出 start～end（含）之間的資料列，未指定則不限制。"""
     frame = data
@@ -185,18 +204,56 @@ def _format_cell(value) -> str:
 def render_comparison(
     stock_files: dict[str, Path],
     loader: Callable[[str], pd.DataFrame] = load_data,
+    *,
+    date_slot=None,
 ) -> None:
     """在 Streamlit 頁面中繪製股票比較與進階分析區塊。"""
     import streamlit as st
+    from database import StockDatabase
+    from watchlist import current_watchlist
 
-    st.subheader("股票比較與進階分析")
     labels = list(stock_files)
-    with st.sidebar:
+    if "comparison_selected" not in st.session_state:
+        st.session_state["comparison_selected"] = labels[:MIN_STOCKS]
+
+    with st.container(key="dashboard_filters"):
+        database = StockDatabase()
+        user_id, favorite_ids = current_watchlist(database)
+        selected_before_add = list(st.session_state.get("comparison_selected", []))
+        merge_label = watchlist_merge_button_label(
+            selected_before_add,
+            favorite_ids,
+            logged_in=user_id is not None,
+        )
+
+        def merge_selected_watchlist() -> None:
+            try:
+                user_id, favorite_ids = current_watchlist(database)
+                if user_id is None:
+                    st.info("請先登入後再使用最愛股票比較")
+                    return
+                selected_labels = list(st.session_state.get("comparison_selected", []))
+                if not selected_labels:
+                    st.warning("請先選擇要加入最愛的比較股票")
+                    return
+                for label in selected_labels:
+                    stock_id = label.split(" ", 1)[0]
+                    if stock_id not in favorite_ids and database.add_to_watchlist(user_id, stock_id):
+                        favorite_ids.append(stock_id)
+            except (OSError, sqlite3.Error, ValueError):
+                st.warning("目前無法載入最愛股票，請稍後再試")
+
+        st.button(
+            merge_label,
+            key="comparison_watchlist_add",
+            on_click=merge_selected_watchlist,
+        )
+
         selected = st.multiselect(
             "選擇比較股票",
             labels,
-            default=labels[:MIN_STOCKS],
             max_selections=MAX_STOCKS,
+            key="comparison_selected",
             help=f"可同時比較 {MIN_STOCKS}～{MAX_STOCKS} 檔股票。",
         )
         if len(selected) >= MAX_STOCKS:
@@ -223,14 +280,16 @@ def render_comparison(
 
     min_date = all_closes.index.min().date()
     max_date = all_closes.index.max().date()
-    with st.sidebar:
-        selected_dates = st.date_input(
-            "比較區間",
-            value=(min_date, max_date),
-            min_value=min_date,
-            max_value=max_date,
-            key="comparison_dates",
-        )
+    date_filter = st if date_slot is None else date_slot.popover(
+        "比較區間", icon=":material/calendar_month:", help="比較區間",
+    )
+    selected_dates = date_filter.date_input(
+        "比較區間",
+        value=(min_date, max_date),
+        min_value=min_date,
+        max_value=max_date,
+        key="comparison_dates",
+    )
     if isinstance(selected_dates, tuple) and len(selected_dates) == 2:
         start_date, end_date = selected_dates
     else:
@@ -243,6 +302,7 @@ def render_comparison(
         return
     period_start, period_end = closes.index[0], closes.index[-1]
     table = performance_table(stocks, period_start, period_end)
+    st.subheader("股票比較與進階分析")
     st.caption(
         f"實際比較區間：{period_start:%Y-%m-%d} ～ {period_end:%Y-%m-%d}，"
         f"共 {len(closes)} 個共同交易日。{PRICE_BASIS_NOTE}"

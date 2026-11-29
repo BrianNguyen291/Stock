@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .venv/
 .env
+/.streamlit/secrets.toml
 data/
 *.csv
 # 根目錄的 <股票代號>.csv 是 app 的種子資料，需要部署。
@@ -10,3 +11,18 @@ data/
 *.sqlite3
 *.sqlite3-journal
 .DS_Store
+# Runtime logs
+logs/
+
+# Temporary update data
+data/pending/
+data/test_holiday/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local SQLite databases
+*.db
+*.sqlite
+*.sqlite3

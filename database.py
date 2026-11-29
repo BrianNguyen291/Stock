@@ -22,6 +22,7 @@ PRICE_COLUMNS = (
     "change", "transaction_count", "note",
 )
 REQUIRED = ("date", "stock_id", "open", "high", "low", "close", "trade_volume")
+ALERT_KINDS = ("price_above", "price_below", "volume_above")
 
 
 def get_database_path() -> Path:
@@ -123,12 +124,73 @@ class StockDatabase:
                     note TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (stock_id, date)
                 );
+                CREATE TABLE IF NOT EXISTS auto_update_stocks (
+                    stock_id TEXT PRIMARY KEY REFERENCES stocks(stock_id),
+                    registered_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                );
+                CREATE TABLE IF NOT EXISTS stock_update_runs (
+                    id INTEGER PRIMARY KEY,
+                    stock_id TEXT NOT NULL,
+                    checked_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    status TEXT NOT NULL,
+                    written_rows INTEGER NOT NULL DEFAULT 0,
+                    latest_source_date TEXT,
+                    latest_database_date TEXT,
+                    error_message TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_stock_update_runs_stock
+                    ON stock_update_runs(stock_id, id);
                 CREATE TABLE IF NOT EXISTS update_logs (
                     id INTEGER PRIMARY KEY,
                     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                     source TEXT NOT NULL,
                     row_count INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY,
+                    provider TEXT NOT NULL CHECK(provider IN ('google', 'local_test')),
+                    subject TEXT NOT NULL,
+                    email TEXT,
+                    display_name TEXT,
+                    UNIQUE (provider, subject)
+                );
+                CREATE TABLE IF NOT EXISTS watchlists (
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    stock_id TEXT NOT NULL,
+                    PRIMARY KEY (user_id, stock_id)
+                );
+                CREATE TABLE IF NOT EXISTS holdings (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    stock_id TEXT NOT NULL,
+                    purchase_price REAL NOT NULL CHECK(purchase_price > 0),
+                    shares INTEGER NOT NULL CHECK(shares > 0),
+                    purchase_date TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS holdings_by_user ON holdings(user_id);
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    stock_id TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('price_above', 'price_below', 'volume_above')),
+                    threshold REAL NOT NULL CHECK(threshold > 0)
+                );
+                CREATE INDEX IF NOT EXISTS alerts_by_user ON alerts(user_id);
+                CREATE TABLE IF NOT EXISTS alert_notifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    event_key TEXT NOT NULL,
+                    stock_label TEXT NOT NULL,
+                    condition TEXT NOT NULL,
+                    trade_date TEXT NOT NULL,
+                    actual TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    is_read INTEGER NOT NULL DEFAULT 0,
+                    dismissed INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE (user_id, event_key)
+                );
+                CREATE INDEX IF NOT EXISTS notifications_by_user
+                    ON alert_notifications(user_id, dismissed, trade_date DESC, id DESC);
             """)
 
     @contextmanager
@@ -141,6 +203,144 @@ class StockDatabase:
                 yield connection
         finally:
             connection.close()
+
+    def upsert_user(
+        self, provider: str, subject: str, *, email: str | None = None, display_name: str | None = None
+    ) -> int:
+        """Register an authenticated identity and return its stable local ID."""
+        if not isinstance(subject, str) or not subject.strip():
+            raise ValueError("缺少帳號識別碼")
+        with self.connect() as connection:
+            connection.execute("""
+                INSERT INTO users(provider, subject, email, display_name) VALUES (?, ?, ?, ?)
+                ON CONFLICT(provider, subject) DO UPDATE SET
+                    email=excluded.email, display_name=excluded.display_name
+                WHERE users.email IS NOT excluded.email
+                   OR users.display_name IS NOT excluded.display_name
+            """, (provider, subject, email, display_name))
+            return connection.execute(
+                "SELECT id FROM users WHERE provider = ? AND subject = ?", (provider, subject)
+            ).fetchone()[0]
+
+    # Personal data methods take the authenticated server-side ID from auth.current_user_id().
+    def add_to_watchlist(self, user_id: int, stock_id: str) -> bool:
+        with self.connect() as connection:
+            result = connection.execute("""
+                INSERT INTO watchlists(user_id, stock_id) VALUES (?, ?)
+                ON CONFLICT(user_id, stock_id) DO NOTHING
+            """, (user_id, _stock_id(stock_id)))
+            return result.rowcount == 1
+
+    def remove_from_watchlist(self, user_id: int, stock_id: str) -> bool:
+        with self.connect() as connection:
+            result = connection.execute(
+                "DELETE FROM watchlists WHERE user_id = ? AND stock_id = ?",
+                (user_id, _stock_id(stock_id)),
+            )
+            return result.rowcount == 1
+
+    def list_watchlist(self, user_id: int) -> list[str]:
+        with self.connect() as connection:
+            return [row[0] for row in connection.execute(
+                "SELECT stock_id FROM watchlists WHERE user_id = ? ORDER BY stock_id",
+                (user_id,),
+            )]
+
+    def add_holding(
+        self, user_id: int, stock_id: str, *, purchase_price: float, shares: int,
+        purchase_date: date | str,
+    ) -> int:
+        if isinstance(purchase_price, bool) or not math.isfinite(purchase_price) or purchase_price <= 0:
+            raise ValueError("買進價必須是有限的正數")
+        if type(shares) is not int or not 0 < shares <= 2**63 - 1:
+            raise ValueError("股數必須是正整數")
+        with self.connect() as connection:
+            result = connection.execute("""
+                INSERT INTO holdings(user_id, stock_id, purchase_price, shares, purchase_date)
+                VALUES (?, ?, ?, ?, ?)
+            """, (user_id, _stock_id(stock_id), purchase_price, shares, _date(purchase_date)))
+            return result.lastrowid
+
+    def remove_holding(self, user_id: int, holding_id: int) -> bool:
+        with self.connect() as connection:
+            result = connection.execute(
+                "DELETE FROM holdings WHERE user_id = ? AND id = ?", (user_id, holding_id)
+            )
+            return result.rowcount == 1
+
+    def list_holdings(self, user_id: int) -> list[dict]:
+        with self.connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute("""
+                SELECT id, stock_id, purchase_price, shares, purchase_date
+                FROM holdings WHERE user_id = ? ORDER BY purchase_date, id
+            """, (user_id,))
+            return [dict(row) for row in rows]
+
+    def add_alert(self, user_id: int, stock_id: str, *, kind: str, threshold: float) -> int:
+        """price_above / price_below 的門檻是收盤價；volume_above 是 20 日均量的倍數。"""
+        if kind not in ALERT_KINDS:
+            raise ValueError("不支援的提醒類型")
+        if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
+                or not math.isfinite(threshold) or threshold <= 0):
+            raise ValueError("提醒門檻必須是有限的正數")
+        with self.connect() as connection:
+            result = connection.execute("""
+                INSERT INTO alerts(user_id, stock_id, kind, threshold) VALUES (?, ?, ?, ?)
+            """, (user_id, _stock_id(stock_id), kind, float(threshold)))
+            return result.lastrowid
+
+    def remove_alert(self, user_id: int, alert_id: int) -> bool:
+        with self.connect() as connection:
+            result = connection.execute(
+                "DELETE FROM alerts WHERE user_id = ? AND id = ?", (user_id, alert_id)
+            )
+            return result.rowcount == 1
+
+    def list_alerts(self, user_id: int) -> list[dict]:
+        with self.connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute("""
+                SELECT id, stock_id, kind, threshold
+                FROM alerts WHERE user_id = ? ORDER BY stock_id, id
+            """, (user_id,))
+            return [dict(row) for row in rows]
+
+    def save_alert_notifications(self, user_id: int, events: list[dict]) -> None:
+        with self.connect() as connection:
+            connection.executemany("""
+                INSERT INTO alert_notifications(user_id, event_key, stock_label, condition, trade_date, actual)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, event_key) DO NOTHING
+            """, [
+                (user_id, event["event_key"], event["label"], event["condition"],
+                 _date(event["date"]), event["actual"])
+                for event in events
+            ])
+
+    def list_alert_notifications(self, user_id: int) -> list[dict]:
+        with self.connect() as connection:
+            connection.row_factory = sqlite3.Row
+            return [dict(row) for row in connection.execute("""
+                SELECT id, stock_label, condition, trade_date, actual, created_at, is_read
+                FROM alert_notifications WHERE user_id = ? AND dismissed = 0
+                ORDER BY trade_date DESC, created_at DESC, id DESC
+            """, (user_id,))]
+
+    def read_alert_notifications(self, user_id: int, notification_ids: list[int]) -> None:
+        with self.connect() as connection:
+            connection.executemany(
+                "UPDATE alert_notifications SET is_read = 1 WHERE user_id = ? AND id = ?",
+                [(user_id, notification_id) for notification_id in notification_ids],
+            )
+
+    def dismiss_alert_notification(self, user_id: int, notification_id: int) -> None:
+        # Retain the event key so the same alert/date cannot recreate a dismissed notification.
+        with self.connect() as connection:
+            connection.execute(
+                "UPDATE alert_notifications SET dismissed = 1, is_read = 1 WHERE user_id = ? AND id = ?",
+                (user_id, notification_id),
+            )
 
     def upsert_prices(self, data: pd.DataFrame, source: str = "api", *, only_if_empty: bool = False) -> int:
         """先驗證整批，再以單一交易寫入股票、股價及成功紀錄。"""
@@ -171,6 +371,75 @@ class StockDatabase:
             )
             connection.execute("INSERT INTO update_logs(source, row_count) VALUES (?, ?)", (source, len(records)))
         return len(records)
+
+    def register_auto_update_stock(self, stock_id: str) -> bool:
+        """Track a valid TWSE lookup for subsequent scheduled updates.
+
+        Only stocks with previously stored daily prices may be registered.
+        Repeated lookups are idempotent; legacy CSV imports aren't enrolled.
+        """
+        stock_id = _stock_id(stock_id)
+        with self.connect() as connection:
+            found = connection.execute(
+                "SELECT 1 FROM daily_prices WHERE stock_id=? LIMIT 1", (stock_id,)
+            ).fetchone()
+            if found is None:
+                raise ValueError("股票尚無有效交易資料，不可加入自動更新清單")
+            cursor = connection.execute("""
+                INSERT INTO auto_update_stocks(stock_id) VALUES (?)
+                ON CONFLICT(stock_id) DO NOTHING
+            """, (stock_id,))
+            return cursor.rowcount == 1
+
+    def list_auto_update_stocks(self) -> list[str]:
+        """Get persistent queried-stock IDs for the shared Azure WebJob."""
+        with self.connect() as connection:
+            return [row[0] for row in connection.execute(
+                "SELECT stock_id FROM auto_update_stocks ORDER BY registered_at, stock_id"
+            )]
+
+    def record_stock_run(self, record: dict) -> None:
+        """Save every WebJob result, including no changes and failures."""
+        errors = record.get("errors") or []
+        message = "; ".join(str(x.get("reason", "")) for x in errors if isinstance(x, dict))
+        with self.connect() as connection:
+            connection.execute("""
+                INSERT INTO stock_update_runs (
+                    stock_id, status, written_rows, latest_source_date,
+                    latest_database_date, error_message
+                ) VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                record["stock_id"], record["status"], int(record.get("written_rows") or 0),
+                record.get("latest_source_date"), record.get("latest_database_date"), message,
+            ))
+
+    def latest_stock_run(self, stock_id: str) -> dict | None:
+        """Return latest automatic check for ticker, not a historic CSV import."""
+        with self.connect() as connection:
+            row = connection.execute("""
+                SELECT checked_at, status, written_rows, latest_source_date,
+                       latest_database_date, error_message
+                FROM stock_update_runs WHERE stock_id = ? ORDER BY id DESC LIMIT 1
+            """, (stock_id,)).fetchone()
+        if row is None:
+            return None
+        keys = ("checked_at", "status", "written_rows", "latest_source_date",
+                "latest_database_date", "error_message")
+        return dict(zip(keys, row))
+
+    def list_available_stocks(self) -> list[dict]:
+        """Stock options come from actual persisted daily_prices, not deployed CSVs."""
+        with self.connect() as connection:
+            rows = connection.execute("""
+                SELECT s.stock_id, s.stock_name, MAX(p.date) AS latest_date
+                FROM stocks s JOIN daily_prices p ON p.stock_id = s.stock_id
+                GROUP BY s.stock_id, s.stock_name
+                ORDER BY s.stock_id
+            """).fetchall()
+        return [
+            {"stock_id": row[0], "stock_name": row[1], "latest_date": row[2]}
+            for row in rows
+        ]
 
     def import_csv(self, path: str | Path, *, only_if_empty: bool = False) -> int:
         data = pd.read_csv(path, encoding="utf-8-sig", dtype={"stock_id": str})
