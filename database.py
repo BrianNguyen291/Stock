@@ -56,6 +56,24 @@ def _date(value) -> str:
     return date.fromisoformat(text).isoformat()
 
 
+def _sales_covered(connection: sqlite3.Connection, user_id: int, stock_id: str) -> bool:
+    """依日期順序檢查：每筆賣出都不超過當日（含）之前買進、尚未賣出的股數。"""
+    buys = connection.execute(
+        "SELECT purchase_date, shares FROM holdings WHERE user_id = ? AND stock_id = ?",
+        (user_id, stock_id),
+    ).fetchall()
+    sold = 0
+    for sale_date, shares in connection.execute(
+        "SELECT sale_date, shares FROM sales WHERE user_id = ? AND stock_id = ? ORDER BY sale_date, id",
+        (user_id, stock_id),
+    ):
+        bought = sum(lot_shares for bought_date, lot_shares in buys if bought_date <= sale_date)
+        sold += shares
+        if sold > bought:
+            return False
+    return True
+
+
 def _stock_id(value) -> str:
     value = str(value).strip()
     if not re.fullmatch(r"[0-9A-Za-z]{4,10}", value):
@@ -148,7 +166,7 @@ class StockDatabase:
                 );
                 CREATE TABLE IF NOT EXISTS users (
                     id INTEGER PRIMARY KEY,
-                    provider TEXT NOT NULL CHECK(provider IN ('google', 'local_test')),
+                    provider TEXT NOT NULL CHECK(provider IN ('google', 'local_test', 'local')),
                     subject TEXT NOT NULL,
                     email TEXT,
                     display_name TEXT,
@@ -165,9 +183,20 @@ class StockDatabase:
                     stock_id TEXT NOT NULL,
                     purchase_price REAL NOT NULL CHECK(purchase_price > 0),
                     shares INTEGER NOT NULL CHECK(shares > 0),
-                    purchase_date TEXT NOT NULL
+                    purchase_date TEXT NOT NULL,
+                    created_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS holdings_by_user ON holdings(user_id);
+                CREATE TABLE IF NOT EXISTS sales (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    stock_id TEXT NOT NULL,
+                    sale_price REAL NOT NULL CHECK(sale_price > 0),
+                    shares INTEGER NOT NULL CHECK(shares > 0),
+                    sale_date TEXT NOT NULL,
+                    created_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS sales_by_user ON sales(user_id);
                 CREATE TABLE IF NOT EXISTS alerts (
                     id INTEGER PRIMARY KEY,
                     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -192,6 +221,92 @@ class StockDatabase:
                 CREATE INDEX IF NOT EXISTS notifications_by_user
                     ON alert_notifications(user_id, dismissed, trade_date DESC, id DESC);
             """)
+        self._allow_local_accounts()
+        self._add_entry_time_columns()
+        with self.connect() as connection:
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS local_accounts (
+                    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL
+                )
+            """)
+
+    def _add_entry_time_columns(self) -> None:
+        """舊資料庫的買進／賣出表補上輸入時間欄，讓同一天的買賣能依實際輸入先後排序。"""
+        with self.connect() as connection:
+            for table in ("holdings", "sales"):
+                columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+                if "created_at" not in columns:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN created_at TEXT")
+
+    def _allow_local_accounts(self) -> None:
+        """舊資料庫的 users.provider 只允許 google／local_test；重建資料表以加入自行註冊的 local。
+
+        重建期間關閉外鍵，避免刪除舊表時連帶刪掉我的最愛、持股等個人資料；完成後再檢查外鍵完整。
+        """
+        connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        try:
+            connection.execute("PRAGMA foreign_keys = OFF")
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                schema = connection.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+                ).fetchone()[0]
+                if "'local'" in schema:
+                    connection.execute("ROLLBACK")
+                    return
+                connection.execute("""
+                    CREATE TABLE users_new (
+                        id INTEGER PRIMARY KEY,
+                        provider TEXT NOT NULL CHECK(provider IN ('google', 'local_test', 'local')),
+                        subject TEXT NOT NULL,
+                        email TEXT,
+                        display_name TEXT,
+                        UNIQUE (provider, subject)
+                    )
+                """)
+                connection.execute("""
+                    INSERT INTO users_new(id, provider, subject, email, display_name)
+                    SELECT id, provider, subject, email, display_name FROM users
+                """)
+                connection.execute("DROP TABLE users")
+                connection.execute("ALTER TABLE users_new RENAME TO users")
+                if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise sqlite3.IntegrityError("使用者資料表升級後外鍵不一致")
+                connection.execute("COMMIT")
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+        finally:
+            connection.close()
+
+    def create_local_account(self, username: str, password_hash: str) -> int:
+        """新增自行註冊的帳號並回傳使用者 ID；帳號已存在時拋出 ValueError。"""
+        with self.connect() as connection:
+            if connection.execute(
+                "SELECT 1 FROM local_accounts WHERE username = ?", (username,)
+            ).fetchone():
+                raise ValueError("這個帳號已經有人使用")
+            try:
+                user_id = connection.execute(
+                    "INSERT INTO users(provider, subject, display_name) VALUES ('local', ?, ?)",
+                    (username, username),
+                ).lastrowid
+                connection.execute(
+                    "INSERT INTO local_accounts(user_id, username, password_hash) VALUES (?, ?, ?)",
+                    (user_id, username, password_hash),
+                )
+            except sqlite3.IntegrityError as exc:  # 兩人同時註冊同一帳號
+                raise ValueError("這個帳號已經有人使用") from exc
+            return user_id
+
+    def local_account_password_hash(self, username: str) -> str | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT password_hash FROM local_accounts WHERE username = ?", (username,)
+            ).fetchone()
+            return None if row is None else row[0]
 
     @contextmanager
     def connect(self):
@@ -256,24 +371,67 @@ class StockDatabase:
             raise ValueError("股數必須是正整數")
         with self.connect() as connection:
             result = connection.execute("""
-                INSERT INTO holdings(user_id, stock_id, purchase_price, shares, purchase_date)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO holdings(user_id, stock_id, purchase_price, shares, purchase_date, created_at)
+                VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
             """, (user_id, _stock_id(stock_id), purchase_price, shares, _date(purchase_date)))
             return result.lastrowid
 
     def remove_holding(self, user_id: int, holding_id: int) -> bool:
+        """刪除一筆買進；若已有賣出紀錄依賴這筆買進，拒絕刪除並保留資料。"""
         with self.connect() as connection:
-            result = connection.execute(
+            found = connection.execute(
+                "SELECT stock_id FROM holdings WHERE user_id = ? AND id = ?", (user_id, holding_id)
+            ).fetchone()
+            if found is None:
+                return False
+            connection.execute(
                 "DELETE FROM holdings WHERE user_id = ? AND id = ?", (user_id, holding_id)
             )
-            return result.rowcount == 1
+            if not _sales_covered(connection, user_id, found[0]):
+                raise ValueError("這筆買進已有對應的賣出紀錄，請先刪除相關的賣出紀錄。")
+            return True
 
     def list_holdings(self, user_id: int) -> list[dict]:
         with self.connect() as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute("""
-                SELECT id, stock_id, purchase_price, shares, purchase_date
+                SELECT id, stock_id, purchase_price, shares, purchase_date, created_at
                 FROM holdings WHERE user_id = ? ORDER BY purchase_date, id
+            """, (user_id,))
+            return [dict(row) for row in rows]
+
+    def add_sale(
+        self, user_id: int, stock_id: str, *, sale_price: float, shares: int, sale_date: date | str,
+    ) -> int:
+        """記錄一筆賣出；賣出股數不可超過該日（含）之前買進、尚未賣出的股數。"""
+        if (isinstance(sale_price, bool) or not isinstance(sale_price, (int, float))
+                or not math.isfinite(sale_price) or sale_price <= 0):
+            raise ValueError("賣出價必須是有限的正數")
+        if type(shares) is not int or not 0 < shares <= 2**63 - 1:
+            raise ValueError("股數必須是正整數")
+        stock_id = _stock_id(stock_id)
+        with self.connect() as connection:
+            result = connection.execute("""
+                INSERT INTO sales(user_id, stock_id, sale_price, shares, sale_date, created_at)
+                VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            """, (user_id, stock_id, float(sale_price), shares, _date(sale_date)))
+            if not _sales_covered(connection, user_id, stock_id):
+                raise ValueError("賣出張數超過賣出日當時的持股。")
+            return result.lastrowid
+
+    def remove_sale(self, user_id: int, sale_id: int) -> bool:
+        with self.connect() as connection:
+            result = connection.execute(
+                "DELETE FROM sales WHERE user_id = ? AND id = ?", (user_id, sale_id)
+            )
+            return result.rowcount == 1
+
+    def list_sales(self, user_id: int) -> list[dict]:
+        with self.connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute("""
+                SELECT id, stock_id, sale_price, shares, sale_date, created_at
+                FROM sales WHERE user_id = ? ORDER BY sale_date, id
             """, (user_id,))
             return [dict(row) for row in rows]
 

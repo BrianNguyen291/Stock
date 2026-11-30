@@ -457,7 +457,6 @@ def render_kline_tab(filtered: pd.DataFrame, stock_label: str, ma_keys: list[str
             if column.checkbox(f"MA{window}", value=True, key=key)
         )
         show_bollinger = columns[len(MA_WINDOWS)].checkbox("布林通道", value=False, key=bollinger_key)
-        columns[-1].caption("滾輪縮放、拖曳平移；游標停留看當日數值。紅 K 漲、綠 K 跌。")
     components.html(
         tradingview_chart(filtered, title=stock_label, ma_windows=ma_windows, show_bollinger=show_bollinger),
         height=TRADINGVIEW_HEIGHT,
@@ -578,7 +577,6 @@ def render_stock_picker(stocks: dict[str, pd.DataFrame]) -> None:
         use_volume = third.checkbox("成交量 > 20 日均量", value=True)
 
     st.subheader("條件選股")
-    st.caption("以所有股票共同可用的最新交易日為基準；多個條件必須同時符合（AND）。")
     available_dates = [data["date"].max() for data in stocks.values() if not data.empty]
     if not available_dates:
         st.error("沒有可用的股票資料。")
@@ -708,7 +706,6 @@ def render_dashboard_toolbar(page: str):
             candidates = []
         if candidates:
             with st.container(key="dashboard_search_suggestions", border=True):
-                st.caption("選擇股票／ETF，立即查詢 TWSE 並加入每日自動更新")
                 for candidate in candidates:
                     st.button(
                         f'{candidate["stock_id"]}　{candidate["stock_name"]}',

@@ -115,6 +115,18 @@ def _portfolio_page(db_path):
     render_portfolio({"2330 台積電": database.query_prices("2330")}, database=database)
 
 
+CATALOG = [{"stock_id": "2330", "stock_name": "台積電"}, {"stock_id": "2454", "stock_name": "聯發科"},
+           {"stock_id": "1101", "stock_name": "台泥"}]
+
+
+@pytest.fixture(autouse=True)
+def offline_catalog(monkeypatch):
+    """頁面測試不連網：證交所上市股票目錄改用固定清單。"""
+    import stock_lookup
+
+    monkeypatch.setattr(stock_lookup, "_twse_search_catalog", lambda: CATALOG)
+
+
 @pytest.fixture
 def page(monkeypatch, tmp_path):
     path = tmp_path / "portfolio.sqlite3"
@@ -162,7 +174,11 @@ def test_logged_in_user_adds_holding_and_sees_profit(page, monkeypatch):
     assert not any(select.label == "刪除持股" for select in app.selectbox)
     import portfolio
 
+<<<<<<< HEAD
+    holding_ids = [("買進", holding["id"]) for holding in database.list_holdings(user_id)]
+=======
     holding_ids = [holding["id"] for holding in database.list_holdings(user_id)]
+>>>>>>> origin/main
     with monkeypatch.context() as callback_context:
         callback_context.setattr(portfolio.st, "session_state", {"portfolio_remove_click": {"row": 0}})
         portfolio._remove_selected(database, user_id, holding_ids)
@@ -179,3 +195,221 @@ def test_missing_price_shows_error_without_saving(page):
     app.button(key="portfolio_submit").click().run()
     assert app.error[0].value == "請輸入買進價。"
     assert database.list_holdings(database.upsert_user("local_test", "test")) == []
+
+
+# ---------- 賣出：先進先出與已實現損益 ----------
+
+def sale(id, stock_id, price, shares, day="2026-01-06"):
+    return {"id": id, "stock_id": stock_id, "sale_price": price, "shares": shares, "sale_date": day}
+
+
+def test_sale_consumes_earliest_lots_first_and_records_realized_profit():
+    from portfolio import allocate_sales, realized_summary
+
+    buys = [lot(1, "2330", 100, 1000, "2026-01-02"), lot(2, "2330", 120, 1000, "2026-01-05")]
+    sales = [sale(1, "2330", 150, 1500)]
+    remaining, _ = allocate_sales(buys, sales)
+    assert remaining == {1: 0, 2: 500}
+
+    stocks = {"2330": ("2330 台積電", quotes("2330", [130]))}
+    row = realized_summary(buys, sales, stocks).iloc[0]
+    assert row["label"] == "2330 台積電"
+    assert row["cost"] == 1000 * 100 + 500 * 120
+    assert row["proceeds"] == 225_000
+    assert row["realized"] == 65_000
+    assert row["return_pct"] == pytest.approx(65_000 / 160_000 * 100)
+
+
+def test_holdings_show_remaining_shares_and_drop_fully_sold_lots():
+    buys = [lot(1, "2330", 100, 1000, "2026-01-02"), lot(2, "2330", 120, 1000, "2026-01-05")]
+    stocks = {"2330": ("2330 台積電", quotes("2330", [130]))}
+    summary = holding_summary(buys, stocks, [sale(1, "2330", 150, 1500)])
+    assert summary["id"].tolist() == [2]
+    assert summary.iloc[0]["shares"] == 500
+    assert summary.iloc[0]["cost"] == 60_000
+
+
+def test_sale_cannot_use_shares_bought_after_the_sale_date():
+    from portfolio import allocate_sales
+
+    buys = [lot(1, "2330", 100, 1000, "2026-01-02"), lot(2, "2330", 120, 1000, "2026-01-10")]
+    with pytest.raises(ValueError):
+        allocate_sales(buys, [sale(1, "2330", 150, 1500, "2026-01-06")])
+
+
+def test_sales_only_match_the_same_stock():
+    from portfolio import allocate_sales
+
+    with pytest.raises(ValueError):
+        allocate_sales([lot(1, "2317", 100, 1000)], [sale(1, "2330", 150, 500)])
+
+
+def test_logged_in_user_sells_and_sees_realized_profit(page):
+    database, app = page
+    user_id = database.upsert_user("local_test", "test")
+    database.add_holding(user_id, "2330", purchase_price=100, shares=2000, purchase_date="2026-01-02")
+    app.session_state[auth.TEST_SESSION_KEY] = True
+    app.run()
+    assert not app.exception
+
+    app.radio(key="portfolio_side").set_value("賣出").run()
+    app.number_input(key="portfolio_price").set_value(120.0)
+    app.number_input(key="portfolio_lots").set_value(0.5)
+    app.button(key="portfolio_submit").click().run()
+    assert not app.exception
+    assert not app.error
+
+    assert [(s["stock_id"], s["shares"], s["sale_price"]) for s in database.list_sales(user_id)] == [
+        ("2330", 500, 120.0)
+    ]
+    metrics = {metric.label: metric.value for metric in app.metric}
+    assert metrics["已實現損益（元）"] == "+10,000"
+    assert metrics["總成本（元）"] == "150,000"  # 剩 1.5 張 × 100
+    records = app.dataframe[0].value  # 買賣合併紀錄表
+    assert records.columns[-1] == "刪除"
+    assert records["類型"].tolist() == ["賣出", "買進"]  # 最新的在上面
+
+
+def test_selling_more_than_held_shows_error_without_saving(page):
+    database, app = page
+    user_id = database.upsert_user("local_test", "test")
+    database.add_holding(user_id, "2330", purchase_price=100, shares=1000, purchase_date="2026-01-02")
+    app.session_state[auth.TEST_SESSION_KEY] = True
+    app.run()
+    app.radio(key="portfolio_side").set_value("賣出").run()
+    app.number_input(key="portfolio_price").set_value(120.0)
+    app.number_input(key="portfolio_lots").set_value(2.0)
+    app.button(key="portfolio_submit").click().run()
+    assert app.error[0].value == "賣出張數超過賣出日當時的持股。"
+    assert database.list_sales(user_id) == []
+
+
+def test_trade_records_merge_buys_and_sells_in_date_order():
+    from portfolio import trade_records
+
+    buys = [lot(1, "2330", 100, 1000, "2026-01-02"), lot(2, "2330", 120, 1000, "2026-01-08")]
+    sales = [sale(1, "2330", 150, 1000, "2026-01-06")]
+    stocks = {"2330": ("2330 台積電", quotes("2330", [130]))}
+    records = trade_records(buys, sales, stocks)
+    assert list(zip(records["kind"], records["id"])) == [("買進", 2), ("賣出", 1), ("買進", 1)]  # 新到舊
+
+    open_lot, sell, sold_out = records.to_dict("records")
+    assert sold_out["remaining_lots"] == 0 and math.isnan(sold_out["pnl"])  # 已全部賣出
+    assert sell["amount"] == 150_000 and sell["pnl"] == 50_000 and math.isnan(sell["remaining_lots"])
+    assert open_lot["remaining_lots"] == 1 and open_lot["pnl"] == 10_000
+
+
+def test_record_filter_and_deleting_a_sell_row(page):
+    import portfolio
+
+    database, app = page
+    user_id = database.upsert_user("local_test", "test")
+    buy = database.add_holding(user_id, "2330", purchase_price=100, shares=2000, purchase_date="2026-01-02")
+    sold = database.add_sale(user_id, "2330", sale_price=120, shares=500, sale_date="2026-01-05")
+    app.session_state[auth.TEST_SESSION_KEY] = True
+    app.run()
+
+    app.radio(key="portfolio_filter").set_value("賣出").run()
+    assert app.dataframe[0].value["類型"].tolist() == ["賣出"]
+    app.radio(key="portfolio_filter").set_value("買進").run()
+    assert app.dataframe[0].value["類型"].tolist() == ["買進"]
+
+    state = {"portfolio_remove_click": {"row": 0}}
+    portfolio_st = portfolio.st
+    original = portfolio_st.session_state
+    try:
+        portfolio.st.session_state = state
+        portfolio._remove_selected(database, user_id, [("買進", buy)])  # 有賣出依賴，不可刪
+        assert "請先刪除相關的賣出紀錄" in state["portfolio_remove_error"]
+        portfolio._remove_selected(database, user_id, [("賣出", sold)])
+    finally:
+        portfolio.st.session_state = original
+    assert database.list_sales(user_id) == []
+    assert [h["id"] for h in database.list_holdings(user_id)] == [buy]
+
+
+# ---------- 買進可搜尋任何上市股票 ----------
+
+def test_buy_options_list_loaded_stocks_first_then_whole_catalog_without_duplicates():
+    from portfolio import buy_options
+
+    options = buy_options(["2330 台積電"], CATALOG)
+    assert options == ["2330 台積電", "1101 台泥", "2454 聯發科"]
+
+
+def test_buy_list_includes_catalog_and_sell_list_only_held(page):
+    database, app = page
+    app.session_state[auth.TEST_SESSION_KEY] = True
+    app.run()
+    assert app.selectbox(key="portfolio_stock").options == ["2330 台積電", "1101 台泥", "2454 聯發科"]
+
+    user_id = database.upsert_user("local_test", "test")
+    database.add_holding(user_id, "2330", purchase_price=100, shares=1000, purchase_date="2026-01-02")
+    app.run()
+    app.radio(key="portfolio_side").set_value("賣出").run()
+    assert app.selectbox(key="portfolio_stock_sell").options == ["2330 台積電"]
+
+
+def test_buying_a_stock_without_prices_fetches_them_and_shows_profit(page, monkeypatch):
+    import stock_lookup
+
+    database, app = page
+    fetched = []
+
+    def fake_fetch(stock_id, days=180):
+        fetched.append(stock_id)
+        database.upsert_prices(quotes(stock_id, [1000.0, 1100.0], name="聯發科"))
+        return {"stock_id": stock_id, "source_rows": 2}
+
+    monkeypatch.setattr(stock_lookup, "fetch_and_store_stock", fake_fetch)
+    app.session_state[auth.TEST_SESSION_KEY] = True
+    app.run()
+    app.selectbox(key="portfolio_stock").set_value("2454 聯發科")
+    app.number_input(key="portfolio_price").set_value(1000.0)
+    app.number_input(key="portfolio_lots").set_value(1.0)
+    app.button(key="portfolio_submit").click().run()
+    assert not app.exception
+    assert fetched == ["2454"]
+
+    assert app.dataframe[0].value["股票"].tolist() == ["2454 聯發科"]
+    metrics = {metric.label: metric.value for metric in app.metric}
+    assert metrics["未實現損益（元）"] == "+100,000"
+
+    app.radio(key="portfolio_side").set_value("賣出").run()
+    assert app.selectbox(key="portfolio_stock_sell").options == ["2454 聯發科"]
+
+
+def test_buy_list_falls_back_to_loaded_stocks_when_catalog_is_unavailable(page, monkeypatch):
+    import requests
+    import stock_lookup
+
+    def offline():
+        raise requests.ConnectionError("offline")
+
+    monkeypatch.setattr(stock_lookup, "_twse_search_catalog", offline)
+    database, app = page
+    app.session_state[auth.TEST_SESSION_KEY] = True
+    app.run()
+    assert not app.exception
+    assert app.selectbox(key="portfolio_stock").options == ["2330 台積電"]
+
+
+def test_same_day_buys_and_sells_follow_entry_order():
+    from portfolio import trade_records
+
+    buys = [
+        {**lot(1, "1101", 20, 1000, "2026-11-29"), "created_at": "2026-11-29T01:00:00.000Z"},
+        {**lot(2, "1101", 24, 1000, "2026-11-29"), "created_at": "2026-11-29T03:00:00.000Z"},
+    ]
+    sales = [{**sale(1, "1101", 30, 1000, "2026-11-29"), "created_at": "2026-11-29T02:00:00.000Z"}]
+    records = trade_records(buys, sales, {"1101": ("1101 台泥", quotes("1101", [25]))})
+    assert list(zip(records["kind"], records["id"])) == [("買進", 2), ("賣出", 1), ("買進", 1)]
+
+
+def test_old_records_without_entry_time_list_sell_above_buy_on_same_day():
+    from portfolio import trade_records
+
+    records = trade_records([lot(1, "1101", 20, 1000, "2026-11-29")],
+                            [sale(1, "1101", 30, 500, "2026-11-29")],
+                            {"1101": ("1101 台泥", quotes("1101", [25]))})
+    assert records["kind"].tolist() == ["賣出", "買進"]

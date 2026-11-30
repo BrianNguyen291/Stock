@@ -1,7 +1,10 @@
 """Landing and account pages for the stock dashboard."""
 
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 from html import escape
+import re
 import sqlite3
 
 import streamlit as st
@@ -26,6 +29,7 @@ DESIGN_TOKENS = """
   --up: #e5484d;
   --down: #12a594;
 }
+[data-testid="InputInstructions"] { display: none; }
 """
 
 PAGE_STYLE = f"""
@@ -296,13 +300,31 @@ body:has(.st-key-market_shell) [role="option"]:is(:hover, [data-focused]) {{ bac
 .section-title {{ margin: 0 0 1rem .15rem; }}
 .section-title h2 {{ color: var(--ink); font-size: 1.5rem; font-weight: 500; letter-spacing: -.02em; padding: 0; margin: 0; }}
 .section-title p {{ color: var(--dim); font-size: .9rem; margin: .25rem 0 0; }}
-.st-key-market_cards [data-testid="stHorizontalBlock"] {{ gap: .75rem; }}
+.st-key-market_cards [data-testid="stHorizontalBlock"] {{
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-rows: 1fr; gap: .75rem;
+}}
+.st-key-market_cards [data-testid="stColumn"],
+.st-key-market_cards [data-testid="stElementContainer"]:has(.stock-card),
+.st-key-market_cards [data-testid="stHtml"]:has(.stock-card) {{
+  width: 100%; min-width: 0; box-sizing: border-box;
+}}
+@media (max-width: 640px) {{
+  .st-key-market_cards [data-testid="stHorizontalBlock"] {{ grid-template-columns: minmax(0, 1fr); }}
+}}
+/* 讓每張卡片撐滿整列高度：沒有「查看個股」按鈕的加權指數卡也與其他卡片同高 */
+.st-key-market_cards [data-testid="stColumn"] [data-testid="stLayoutWrapper"]:has(> [class*="st-key-market_card_"]) {{
+  flex: 1 1 auto;
+}}
 [class*="st-key-market_card_"] {{
   background: var(--surface); border-radius: 24px; padding: 1.1rem; gap: .7rem;
+  box-sizing: border-box; height: 100%; width: 100%;
   transition: background .2s ease;
 }}
 [class*="st-key-market_card_"]:hover {{ background: var(--surface-hover); }}
-.stock-card {{ background: #000; border-radius: 16px; padding: 1rem 1.1rem .8rem; }}
+.stock-card {{
+  box-sizing: border-box; height: calc(7.1rem + 56px);
+  background: #000; border-radius: 16px; padding: 1rem 1.1rem .8rem;
+}}
 .stock-card-head {{ display: flex; justify-content: space-between; gap: .5rem; color: var(--dim); font-size: .84rem; }}
 .stock-card-price {{
   display: flex; align-items: baseline; gap: .55rem; margin-top: .35rem; color: var(--ink);
@@ -322,6 +344,12 @@ body:has(.st-key-market_shell) [role="option"]:is(:hover, [data-focused]) {{ bac
 .account-copy p, .st-key-account_panel [data-testid="stCaptionContainer"] {{ color: var(--dim); }}
 .account-copy p {{ margin: .35rem 0 0; }}
 .st-key-account_panel [data-testid="stForm"] {{ background: #000; border: 0; border-radius: 16px; }}
+/* 登入／註冊分頁：未選取為灰字，選取中為白字＋白色底線 */
+.st-key-account_panel [data-testid="stTab"],
+.st-key-account_panel [data-testid="stTab"] p {{ color: var(--dim); font-size: 1rem; font-weight: 500; }}
+.st-key-account_panel [data-testid="stTab"][aria-selected="true"],
+.st-key-account_panel [data-testid="stTab"][aria-selected="true"] p {{ color: var(--ink); }}
+.st-key-account_panel [data-testid="stTab"] .react-aria-SelectionIndicator {{ background-color: var(--ink); }}
 .st-key-account_panel label {{ color: var(--ink); }}
 .st-key-account_panel [data-baseweb="input"],
 .st-key-account_panel [data-baseweb="base-input"],
@@ -376,10 +404,10 @@ def open_watchlist_page(navigate=None):
 
 def _profile_details(identity, navigate=None):
     import auth
-    local_test = identity.provider == "local_test"
-    provider = "測試帳號" if local_test else "Google 帳號"
+    local_account = identity.provider in ("local_test", "local")
+    provider = {"local_test": "測試帳號", "local": "一般帳號"}.get(identity.provider, "Google 帳號")
     name = escape(identity.display_name or provider)
-    identifier = escape(identity.subject if local_test else identity.email or "")
+    identifier = escape(identity.subject if local_account else identity.email or "")
     watchlist_count = 0
     try:
         user_id = auth.current_user_id()
@@ -474,29 +502,152 @@ def _sparkline(closes, color):
     return f'<div class="stock-spark" style="background-image:url(data:image/svg+xml;base64,{source})"></div>'
 
 
-def _render_cards(quotes, navigate):
-    if not quotes:
-        return
+@st.cache_data(ttl=900, show_spinner=False)
+def _market_focus():
+    response = requests.get(
+        "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
+        params={"response": "json", "type": "ALLBUT0999"}, timeout=8,
+    )
+    response.raise_for_status()
+    report = response.json()
+    date = datetime.strptime(report["date"], "%Y%m%d")
+    index_quote = None
+    stocks = []
+    for table in report["tables"]:
+        fields = table.get("fields", [])
+        for cells in table.get("data", []):
+            row = dict(zip(fields, cells))
+            if row.get("指數") == "發行量加權股價指數":
+                index_quote = ("TAIEX 台灣加權指數", float(row["收盤指數"].replace(",", "")),
+                               float(row["漲跌百分比(%)"]), date)
+            code = row.get("證券代號", "")
+            if not re.fullmatch(r"[1-9][0-9]{3}", code):
+                continue
+            try:
+                volume = int(row["成交股數"].replace(",", ""))
+                close = float(row["收盤價"].replace(",", ""))
+            except ValueError:
+                continue
+            if volume <= 0 or close <= 0:
+                continue
+            sign = re.sub(r"<[^>]+>", "", row["漲跌(+/-)"]).strip()
+            change = None
+            if sign in ("+", "-", ""):
+                try:
+                    diff = float(row["漲跌價差"].replace(",", "")) * (-1 if sign == "-" else 1)
+                except ValueError:
+                    pass
+                else:
+                    if close > diff:
+                        change = diff / (close - diff) * 100
+            stocks.append((volume, code, (f"{code} {row['證券名稱']}", close, change, date)))
+    if index_quote is None or not stocks:
+        raise ValueError("Missing market summary")
+    stocks.sort(key=lambda item: (-item[0], item[1]))
+    return [index_quote, *(item[2] for item in stocks[:5])]
+
+
+TAIEX_HISTORY_URL = "https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST"
+FOCUS_HISTORY_MONTHS = 3   # 約 60 個交易日，與本機股票的走勢長度一致
+FOCUS_HISTORY_DAYS = 60
+
+
+def _month_starts_before(trade_date: date, months: int = FOCUS_HISTORY_MONTHS) -> list[date]:
+    """trade_date 所在月份往前共 months 個月的月初，由舊到新。"""
+    year, month = trade_date.year, trade_date.month
+    starts = []
+    for _ in range(months):
+        starts.append(date(year, month, 1))
+        year, month = (year, month - 1) if month > 1 else (year - 1, 12)
+    return starts[::-1]
+
+
+def _taiex_month_closes(session, month: date) -> dict[str, float]:
+    from crawler import roc_to_iso
+
+    response = session.get(TAIEX_HISTORY_URL, params={"date": month.strftime("%Y%m%d"), "response": "json"},
+                           timeout=(10, 30))
+    response.raise_for_status()
+    payload = response.json()
+    if str(payload.get("stat", "")) != "OK":
+        return {}
+    column = payload["fields"].index("收盤指數")
+    return {roc_to_iso(row[0]): float(str(row[column]).replace(",", "")) for row in payload["data"]}
+
+
+def _stock_month_closes(session, month: date, code: str) -> dict[str, float]:
+    from crawler import fetch_month
+
+    return {row["date"]: float(row["close"]) for row in fetch_month(session, month, code)
+            if row.get("close") is not None}
+
+
+def fetch_focus_history(code: str, trade_date: date) -> list[float]:
+    """向證交所抓最近約 60 個交易日的收盤（個股）或收盤指數（TAIEX），用於卡片走勢線。"""
+    from crawler import create_session
+
+    session = create_session()
+    closes: dict[str, float] = {}
+    for month in _month_starts_before(trade_date):
+        if code == "TAIEX":
+            closes.update(_taiex_month_closes(session, month))
+        else:
+            closes.update(_stock_month_closes(session, month, code))
+    last_day = trade_date.isoformat()
+    return [close for day, close in sorted(closes.items()) if day <= last_day][-FOCUS_HISTORY_DAYS:]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _focus_histories(requests_needed: tuple[tuple[str, date], ...]) -> dict[str, list[float]]:
+    """平行抓取多檔的走勢；單檔失敗只少一條走勢線，不影響其他卡片。"""
+    def safe_fetch(item):
+        code, trade_date = item
+        try:
+            return code, fetch_focus_history(code, trade_date)
+        except (requests.RequestException, ValueError, KeyError, IndexError):
+            return code, []
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return dict(pool.map(safe_fetch, requests_needed))
+
+
+def _render_cards(quotes, queue_search):
     colors = {"up": "#ff6b73", "down": "#3ddbb8", "flat": "#a3a4aa"}
     with st.container(key="market_cards"):
         st.html(
             '<div class="section-title"><h2>市場焦點</h2>'
-            '<p>近 60 個交易日走勢與最近交易日收盤。</p></div>'
+            '<p>台灣加權指數與最近交易日成交量前五名上市個股。</p></div>'
         )
-        columns = st.columns(3)
-        for index, (label, close, change, trade_date, closes) in enumerate(quotes):
+        try:
+            focus = _market_focus()
+        except (requests.RequestException, KeyError, ValueError):
+            st.caption("暫時無法取得證交所市場行情。")
+            return
+        history = {(label, day.date()): closes for label, _, _, day, closes in quotes}
+        # 本機沒有資料的卡片（加權指數、當日熱門股），改向證交所抓最近走勢。
+        missing = tuple(
+            (label.partition(" ")[0], trade_date.date()) for label, _, _, trade_date in focus
+            if len(history.get((label, trade_date.date()), [])) < 2
+        )
+        fetched = _focus_histories(missing) if missing else {}
+        for index, (label, close, change, trade_date) in enumerate(focus):
+            if index % 3 == 0:
+                columns = st.columns(3)
             code, _, name = label.partition(" ")
-            direction = _direction(change)
+            closes = history.get((label, trade_date.date())) or fetched.get(code, [])
+            direction = _direction(change) if change is not None else "flat"
+            change_text = f"{change:+.2f}%" if change is not None else "—"
             with columns[index % 3].container(key=f"market_card_{code}"):
                 st.html(
                     '<div class="stock-card"><div class="stock-card-head">'
                     f'<span>{escape(name or code)} · {escape(code)}</span>'
                     f'<span>{trade_date:%m/%d}</span></div>'
                     f'<div class="stock-card-price">{close:,.2f}'
-                    f'<span class="{direction}">{change:+.2f}%</span></div>'
+                    f'<span class="{direction}">{change_text}</span></div>'
                     f'{_sparkline(closes, colors[direction])}</div>'
                 )
-                st.button("查看個股 →", on_click=navigate, args=("個股儀表板", label), key=f"market_open_{code}")
+                if code != "TAIEX":
+                    st.button("查看個股 →", on_click=queue_search, args=(code,), key=f"market_open_{code}")
 
 
 def render_home(stock_labels, quotes, navigate):
@@ -566,7 +717,6 @@ def render_home(stock_labels, quotes, navigate):
                     if candidates:
                         # No st.empty() or on-the-fly container clearing.
                         with st.container(key="market_suggestions", height=265, border=False):
-                            st.caption("相關股票／ETF · 點選後直接查詢")
                             for item in candidates:
                                 code = item["stock_id"]
                                 label = f'{code}　{item["stock_name"]}'
@@ -595,7 +745,7 @@ def render_home(stock_labels, quotes, navigate):
                         for column, label in zip(st.columns(len(shortcuts)), shortcuts):
                             column.button(label, on_click=navigate, args=("個股儀表板", label))
         _render_ticker(quotes)
-        _render_cards(quotes, navigate)
+        _render_cards(quotes, queue_search)
 
 
 def render_login(navigate):
@@ -610,8 +760,8 @@ def render_login(navigate):
                 return
             st.html("""
             <div class="account-copy">
-              <h1>登入</h1>
-              <p>登入後可使用個人股票資料功能。</p>
+              <h1>登入／註冊</h1>
+              <p>登入或註冊帳號後，可使用我的最愛、持股損益與價格提醒。</p>
             </div>
             """)
             render_auth(on_success=lambda: navigate("首頁"))

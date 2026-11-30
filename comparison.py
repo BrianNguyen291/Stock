@@ -231,6 +231,19 @@ def render_comparison(
                 user_id, favorite_ids = current_watchlist(database)
                 if user_id is None:
                     st.info("請先登入後再使用最愛股票比較")
+<<<<<<< HEAD
+                else:
+                    selected_before_add = list(st.session_state.get("comparison_selected", []))
+                    if not selected_before_add:
+                        st.warning("請先選擇要加入最愛的比較股票")
+                    else:
+                        for label in selected_before_add:
+                            stock_id = label.split(" ", 1)[0]
+                            if stock_id not in favorite_ids:
+                                database.add_to_watchlist(user_id, stock_id)
+
+                        st.rerun()
+=======
                     return
                 selected_labels = list(st.session_state.get("comparison_selected", []))
                 if not selected_labels:
@@ -240,6 +253,7 @@ def render_comparison(
                     stock_id = label.split(" ", 1)[0]
                     if stock_id not in favorite_ids and database.add_to_watchlist(user_id, stock_id):
                         favorite_ids.append(stock_id)
+>>>>>>> origin/main
             except (OSError, sqlite3.Error, ValueError):
                 st.warning("目前無法載入最愛股票，請稍後再試")
 
@@ -303,10 +317,6 @@ def render_comparison(
     period_start, period_end = closes.index[0], closes.index[-1]
     table = performance_table(stocks, period_start, period_end)
     st.subheader("股票比較與進階分析")
-    st.caption(
-        f"實際比較區間：{period_start:%Y-%m-%d} ～ {period_end:%Y-%m-%d}，"
-        f"共 {len(closes)} 個共同交易日。{PRICE_BASIS_NOTE}"
-    )
     has_volatility = len(closes) - 1 >= MIN_RETURNS_FOR_VOLATILITY
     if not has_volatility:
         st.warning(
@@ -324,7 +334,6 @@ def render_comparison(
         )
 
     st.subheader("累積報酬率走勢（%）")
-    st.caption("以區間第一個共同交易日為基準 0%，消除股價高低差異，直接比較漲跌表現。")
     st.line_chart(cumulative_returns(closes))
 
     returns = daily_returns(closes)
@@ -350,16 +359,11 @@ def render_comparison(
         st.dataframe(wins)
 
     st.subheader("期間績效分析")
-    st.caption(
-        f"{period_start:%Y-%m-%d} ～ {period_end:%Y-%m-%d}，共 {len(closes)} 個共同交易日；"
-        f"年化波動度 = 日報酬樣本標準差 × √{TRADING_DAYS_PER_YEAR}。{PRICE_BASIS_NOTE}"
-    )
     display = table.T.map(_format_cell)
     st.dataframe(display)
 
     st.subheader("風險報酬散點圖")
     if has_volatility:
-        st.caption("越靠左上代表承擔較低波動、取得較高報酬；數值與上方績效表相同。")
         st.altair_chart(risk_return_chart(risk_return_points(table)))
     else:
         st.info("資料不足，無法繪製風險報酬散點圖，請選擇較長的比較區間。")

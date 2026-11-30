@@ -60,7 +60,9 @@ def test_holdings_are_isolated_even_when_both_accounts_own_same_stock(database):
     lot_a = database.add_holding(a, "2327", purchase_price=100, shares=1000, purchase_date="2026-01-02")
     lot_b = database.add_holding(b, "2327", purchase_price=200, shares=2000, purchase_date="2026-01-05")
 
-    assert database.list_holdings(a) == [
+    holdings = database.list_holdings(a)
+    assert holdings[0].pop("created_at")  # 新增時記錄輸入時間
+    assert holdings == [
         {"id": lot_a, "stock_id": "2327", "purchase_price": 100, "shares": 1000, "purchase_date": "2026-01-02"}
     ]
     assert [lot["id"] for lot in database.list_holdings(b)] == [lot_b]
@@ -209,3 +211,103 @@ def test_local_restart_and_replaced_deployment_preserve_database(tmp_path, monke
         str(path), str(len(before)),
     ], check=True, cwd=deployment, capture_output=True)
     pd.testing.assert_frame_equal(before, StockDatabase(path).query_prices("2327"))
+
+
+def test_sales_are_validated_against_holdings_and_isolated(database):
+    a = database.upsert_user("google", "subject-a")
+    b = database.upsert_user("google", "subject-b")
+    buy = database.add_holding(a, "2330", purchase_price=100, shares=1000, purchase_date="2026-01-02")
+
+    with pytest.raises(ValueError):
+        database.add_sale(a, "2330", sale_price=120, shares=1001, sale_date="2026-01-05")
+    with pytest.raises(ValueError):
+        database.add_sale(a, "2330", sale_price=120, shares=500, sale_date="2026-01-01")
+    with pytest.raises(ValueError):
+        database.add_sale(b, "2330", sale_price=120, shares=500, sale_date="2026-01-05")
+    assert database.list_sales(a) == []
+
+    sold = database.add_sale(a, "2330", sale_price=120, shares=600, sale_date="2026-01-05")
+    with pytest.raises(ValueError):
+        database.add_sale(a, "2330", sale_price=120, shares=500, sale_date="2026-01-06")
+    sales = database.list_sales(a)
+    assert sales[0].pop("created_at")
+    assert sales == [
+        {"id": sold, "stock_id": "2330", "sale_price": 120.0, "shares": 600, "sale_date": "2026-01-05"}
+    ]
+    assert database.list_sales(b) == []
+    assert not database.remove_sale(b, sold)
+
+
+def test_buy_used_by_a_sale_cannot_be_removed_until_the_sale_is(database):
+    user = database.upsert_user("google", "subject-a")
+    buy = database.add_holding(user, "2330", purchase_price=100, shares=1000, purchase_date="2026-01-02")
+    sold = database.add_sale(user, "2330", sale_price=120, shares=600, sale_date="2026-01-05")
+
+    with pytest.raises(ValueError):
+        database.remove_holding(user, buy)
+    assert [lot["id"] for lot in database.list_holdings(user)] == [buy]
+
+    assert database.remove_sale(user, sold)
+    assert database.remove_holding(user, buy)
+    assert database.list_holdings(user) == []
+
+
+@pytest.mark.parametrize("price", [0, -1, float("nan"), float("inf"), True])
+def test_invalid_sale_price_is_rejected(database, price):
+    user = database.upsert_user("google", "subject-a")
+    database.add_holding(user, "2330", purchase_price=100, shares=1000, purchase_date="2026-01-02")
+    with pytest.raises(ValueError):
+        database.add_sale(user, "2330", sale_price=price, shares=100, sale_date="2026-01-05")
+
+
+def test_old_users_table_is_upgraded_without_losing_personal_data(tmp_path):
+    path = tmp_path / "old.sqlite3"
+    with sqlite3.connect(path) as old:
+        old.executescript("""
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                provider TEXT NOT NULL CHECK(provider IN ('google', 'local_test')),
+                subject TEXT NOT NULL, email TEXT, display_name TEXT,
+                UNIQUE (provider, subject)
+            );
+            CREATE TABLE watchlists (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                stock_id TEXT NOT NULL, PRIMARY KEY (user_id, stock_id)
+            );
+            INSERT INTO users(id, provider, subject) VALUES (7, 'local_test', 'test');
+            INSERT INTO watchlists VALUES (7, '2330');
+        """)
+
+    database = StockDatabase(path)
+    assert database.upsert_user("local_test", "test") == 7
+    assert database.list_watchlist(7) == ["2330"]
+    new_user = database.create_local_account("alice", "hash")
+    assert database.local_account_password_hash("alice") == "hash"
+    assert database.upsert_user("local", "alice") == new_user
+    with pytest.raises(ValueError):
+        database.create_local_account("alice", "other")
+
+    StockDatabase(path)  # 已升級過的資料庫再次開啟不會重複升級
+    assert database.list_watchlist(7) == ["2330"]
+
+
+def test_entry_time_column_is_added_to_old_holdings_and_sales_tables(tmp_path):
+    path = tmp_path / "old-trades.sqlite3"
+    with sqlite3.connect(path) as old:
+        old.executescript("""
+            CREATE TABLE users (id INTEGER PRIMARY KEY,
+                provider TEXT NOT NULL CHECK(provider IN ('google', 'local_test', 'local')),
+                subject TEXT NOT NULL, email TEXT, display_name TEXT, UNIQUE (provider, subject));
+            CREATE TABLE holdings (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, stock_id TEXT NOT NULL,
+                purchase_price REAL NOT NULL, shares INTEGER NOT NULL, purchase_date TEXT NOT NULL);
+            CREATE TABLE sales (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, stock_id TEXT NOT NULL,
+                sale_price REAL NOT NULL, shares INTEGER NOT NULL, sale_date TEXT NOT NULL);
+            INSERT INTO users VALUES (1, 'local_test', 'test', NULL, NULL);
+            INSERT INTO holdings VALUES (5, 1, '1101', 20, 1000, '2026-11-29');
+        """)
+    database = StockDatabase(path)
+    assert database.list_holdings(1) == [{"id": 5, "stock_id": "1101", "purchase_price": 20.0, "shares": 1000,
+                                          "purchase_date": "2026-11-29", "created_at": None}]
+    database.add_sale(1, "1101", sale_price=30, shares=500, sale_date="2026-11-29")
+    assert database.list_sales(1)[0]["created_at"]
