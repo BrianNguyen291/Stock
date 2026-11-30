@@ -54,11 +54,16 @@ def test_app_dashboard_can_add_and_open_watchlist(monkeypatch, tmp_path):
     app.run()
     assert not app.exception
 
-    add_button = app.button(key="watchlist_add_2492")
-    assert add_button is not None
-    add_button.click().run()
+    toggle = app.button(key="watchlist_toggle_2492")
+    assert toggle.label == "☆ 加入最愛"
+    toggle.click().run()
     assert not app.exception
 
     database = StockDatabase(tmp_path / "app-watchlist.sqlite3")
     user_id = database.upsert_user("local_test", "test")
     assert database.list_watchlist(user_id) == ["2492"]
+    # 同一顆按鈕切換成「移除最愛」，再按一次就移除
+    toggle = app.button(key="watchlist_toggle_2492")
+    assert toggle.label == "⭐ 移除最愛"
+    toggle.click().run()
+    assert database.list_watchlist(user_id) == []

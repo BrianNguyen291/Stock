@@ -79,19 +79,12 @@ def render_watchlist_toggle(stock_id: str, latest_name: str) -> None:
     try:
         database = StockDatabase()
         in_watchlist = stock_id in database.list_watchlist(user_id)
-        if in_watchlist:
-            watchlist_col.button(
-                "⭐ 移除最愛",
-                key=f"watchlist_remove_{stock_id}",
-                use_container_width=True,
-                on_click=remove_favorite,
-            )
-        else:
-            watchlist_col.button(
-            "☆ 加入最愛",
-            key=f"watchlist_add_{stock_id}",
+        # 同一個 key、只換文字與動作：換成不同 key 會讓舊按鈕在重繪時殘留一瞬間，看起來多一顆按鈕閃一下。
+        watchlist_col.button(
+            "⭐ 移除最愛" if in_watchlist else "☆ 加入最愛",
+            key=f"watchlist_toggle_{stock_id}",
             use_container_width=True,
-            on_click=add_favorite,
+            on_click=remove_favorite if in_watchlist else add_favorite,
         )
     except (OSError, sqlite3.Error, ValueError):
         st.error("目前無法更新收藏狀態，請稍後再試。")

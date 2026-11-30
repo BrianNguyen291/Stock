@@ -13,6 +13,7 @@ import sqlite3
 
 import altair as alt
 import pandas as pd
+import requests
 import streamlit as st
 
 import auth
@@ -58,6 +59,31 @@ def lots_to_shares(lots: float) -> int:
 def frames_by_stock_id(stocks: dict[str, pd.DataFrame]) -> dict[str, tuple[str, pd.DataFrame]]:
     """app 以「代號 名稱」為鍵，這裡改成以代號查詢 (顯示名稱, 行情)。"""
     return {label.split(" ", 1)[0]: (label, frame) for label, frame in stocks.items()}
+
+
+def buy_options(stock_labels: list[str], catalog: list[dict[str, str]]) -> list[str]:
+    """買進可選：已載入行情的股票在前，其餘依代號列出證交所全部上市股票（同代號不重複）。"""
+    known = {label.split(" ", 1)[0] for label in stock_labels}
+    extra = sorted(
+        (f'{item["stock_id"]} {item["stock_name"]}' for item in catalog if item["stock_id"] not in known),
+        key=lambda label: label.split(" ", 1)[0],
+    )
+    return list(stock_labels) + extra
+
+
+def with_stored_prices(stocks_by_id: dict[str, tuple[str, pd.DataFrame]], stock_ids,
+                       database: StockDatabase) -> dict[str, tuple[str, pd.DataFrame]]:
+    """持股中若有 app 尚未載入的股票（例如剛從證交所搜尋買進），直接從資料庫讀行情。"""
+    missing = sorted({stock_id for stock_id in stock_ids if stock_id not in stocks_by_id})
+    if not missing:
+        return stocks_by_id
+    names = {item["stock_id"]: item["stock_name"] for item in database.list_available_stocks()}
+    result = dict(stocks_by_id)
+    for stock_id in missing:
+        frame = database.query_prices(stock_id, indicators=False)
+        if not frame.empty:
+            result[stock_id] = (f"{stock_id} {names.get(stock_id, '')}".strip(), frame)
+    return result
 
 
 def latest_row(frame: pd.DataFrame | None) -> pd.Series | None:
@@ -141,8 +167,13 @@ def trade_records(holdings: list[dict], sales: list[dict],
             "cost": sale["cost"], "latest_close": math.nan, "amount": sale["proceeds"],
             "pnl": sale["realized"], "return_pct": sale["return_pct"],
         })
+    # 最新的在最上面：依交易日期由新到舊；同一天再依實際輸入先後（created_at）由新到舊，買賣交錯呈現。
+    # 舊紀錄沒有輸入時間時，排在同日有輸入時間的紀錄之後，且同日賣出在買進之上。
+    entered = {(BUY, lot["id"]): lot.get("created_at") or "" for lot in holdings}
+    entered.update({(SELL, sale["id"]): sale.get("created_at") or "" for sale in sales})
     order = {BUY: 0, SELL: 1}
-    rows.sort(key=lambda row: (row["date"], order[row["kind"]], row["id"]))
+    rows.sort(key=lambda row: (row["date"], entered[(row["kind"], row["id"])], order[row["kind"]], row["id"]),
+              reverse=True)
     return pd.DataFrame(rows, columns=RECORD_COLUMNS)
 
 
@@ -259,8 +290,9 @@ def _render_add_form(database: StockDatabase, user_id: int, stock_labels: list[s
     with st.form("portfolio_add", clear_on_submit=True, border=True):
         st.markdown("**記錄賣出**" if selling else "**新增持股**")
         stock_col, price_col, lots_col, date_col = st.columns([2, 1, 1, 1])
-        label = stock_col.selectbox("股票", held_labels if selling else stock_labels,
-                                    key="portfolio_stock_sell" if selling else "portfolio_stock")
+        label = stock_col.selectbox("股票", held_labels if selling else _all_buy_options(stock_labels),
+                                    key="portfolio_stock_sell" if selling else "portfolio_stock",
+                                    placeholder="輸入代號或名稱搜尋")
         price = price_col.number_input(f"{side}價（元）", min_value=0.01, value=None, step=0.5,
                                        format="%.2f", key="portfolio_price")
         lots = lots_col.number_input("張數", min_value=0.001, value=1.0, step=1.0,
@@ -292,6 +324,35 @@ def _render_add_form(database: StockDatabase, user_id: int, stock_labels: list[s
     except (OSError, sqlite3.Error):
         st.error(f"{side}紀錄儲存失敗，請稍後再試。")
         return
+    if not selling and label not in stock_labels:
+        _fetch_prices_for_new_stock(stock_id)
+
+
+def _all_buy_options(stock_labels: list[str]) -> list[str]:
+    """證交所目錄暫時抓不到時，退回只列出已載入行情的股票。"""
+    from stock_lookup import _twse_search_catalog
+
+    try:
+        catalog = _twse_search_catalog()
+    except (requests.RequestException, ValueError, OSError):
+        return stock_labels
+    return buy_options(stock_labels, catalog)
+
+
+def _fetch_prices_for_new_stock(stock_id: str) -> None:
+    """買進尚無行情的股票時，向證交所抓近半年日成交資料，並加入每日自動更新。"""
+    from stock_lookup import cached_stock_prices, fetch_and_store_stock
+
+    try:
+        with st.spinner("正在向證交所取得這檔股票的行情…"):
+            result = fetch_and_store_stock(stock_id, days=180)
+    except (RuntimeError, ValueError, OSError, requests.RequestException):
+        st.warning("已記錄買進，但暫時無法取得這檔股票的行情，損益稍後才會顯示。")
+        return
+    if not result.get("source_rows"):
+        st.warning("已記錄買進，但證交所沒有回傳這檔股票的交易資料。")
+        return
+    cached_stock_prices.clear()
 
 
 def _remove_selected(database: StockDatabase, user_id: int, records: list[tuple[str, int]]) -> None:
@@ -415,8 +476,9 @@ def render_portfolio(stocks: dict[str, pd.DataFrame], navigate=None, *, database
 
     def load():
         holdings, sales = database.list_holdings(user_id), database.list_sales(user_id)
-        return (holding_summary(holdings, by_id, sales), realized_summary(holdings, sales, by_id),
-                trade_records(holdings, sales, by_id))
+        prices = with_stored_prices(by_id, [lot["stock_id"] for lot in holdings], database)
+        return (holding_summary(holdings, prices, sales), realized_summary(holdings, sales, prices),
+                trade_records(holdings, sales, prices))
 
     totals_area = st.container()
     removal_error = st.session_state.pop("portfolio_remove_error", None)
