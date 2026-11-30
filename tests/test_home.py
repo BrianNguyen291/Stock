@@ -20,6 +20,17 @@ def test_map_document_embeds_land_without_placeholder(monkeypatch):
 
 
 def test_home_page_renders_stock_cards(monkeypatch, tmp_path):
+    import datetime as _dt
+
+    import home as home_module
+
+    # 不連證交所：CI runner 連線不穩時卡片會消失，造成測試偶發失敗。
+    day = _dt.datetime(2026, 11, 27)
+    monkeypatch.setattr(home_module, "_market_focus", lambda: [
+        ("TAIEX 台灣加權指數", 23000.0, 0.5, day),
+        ("2330 台積電", 1000.0, 1.2, day),
+    ])
+    monkeypatch.setattr(home_module, "_focus_histories", lambda needed: {})
     monkeypatch.setenv("STOCK_DB_PATH", str(tmp_path / "stock.sqlite3"))
     app = AppTest.from_file(str(Path(__file__).parent.parent / "app.py"), default_timeout=60).run()
     assert not app.exception
