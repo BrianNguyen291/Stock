@@ -324,7 +324,6 @@ def _render_add_form(database: StockDatabase, user_id: int, stock_labels: list[s
     except (OSError, sqlite3.Error):
         st.error(f"{side}紀錄儲存失敗，請稍後再試。")
         return
-<<<<<<< HEAD
     if not selling and label not in stock_labels:
         _fetch_prices_for_new_stock(stock_id)
 
@@ -375,32 +374,12 @@ def _remove_selected(database: StockDatabase, user_id: int, records: list[tuple[
 
 def _render_totals(summary: pd.DataFrame, realized: pd.DataFrame) -> None:
     if summary.empty and realized.empty:
-=======
-
-
-def _remove_selected(database: StockDatabase, user_id: int, holding_ids: list[int]) -> None:
-    click = st.session_state.get("portfolio_remove_click")
-    if click is None:
-        return
-    try:
-        database.remove_holding(user_id, holding_ids[click["row"]])
-    except (OSError, sqlite3.Error, ValueError):
-        st.error("持股刪除失敗，請稍後再試。")
-
-
-def _render_totals(summary: pd.DataFrame) -> None:
-    if summary.empty:
->>>>>>> origin/main
         st.info("尚未記錄持股，請在下方輸入買進價、張數與日期。")
         return
     totals = portfolio_totals(summary)
     cards = st.container(key="dashboard_summary")
-<<<<<<< HEAD
     cost_col, value_col, pnl_col, return_col, realized_col = cards.columns(5)
     realized_col.metric("已實現損益（元）", f'{realized["realized"].sum():+,.0f}')
-=======
-    cost_col, value_col, pnl_col, return_col = cards.columns(4)
->>>>>>> origin/main
     cost_col.metric("總成本（元）", _money(totals["cost"]))
     value_col.metric("目前市值（元）", _money(totals["market_value"]))
     # delta_color="inverse"：正數顯示紅色，符合台股漲紅跌綠。
@@ -411,41 +390,6 @@ def _render_totals(summary: pd.DataFrame) -> None:
     if totals["unpriced"]:
         st.warning(f'{totals["unpriced"]} 筆持股查無行情，未計入總計與比重。')
 
-<<<<<<< HEAD
-=======
-
-def _render_overview(summary: pd.DataFrame, database: StockDatabase, user_id: int) -> None:
-    if summary.empty:
-        return
-    table = pd.DataFrame({
-        "股票": summary["label"],
-        "買進日期": summary["purchase_date"],
-        "買進價": summary["purchase_price"],
-        "張數": summary["shares"] / LOT_SIZE,
-        "成本（元）": summary["cost"],
-        "最新收盤價": summary["latest_close"],
-        "收盤日": summary["quote_date"].astype(str).replace("None", "-"),
-        "市值（元）": summary["market_value"],
-        "未實現損益（元）": summary["unrealized"],
-        "報酬率（%）": summary["return_pct"],
-        "刪除": ["刪除"] * len(summary),
-    })
-    styled = table.style.format({
-        "買進價": "{:,.2f}", "張數": "{:,.3f}", "成本（元）": "{:,.0f}", "最新收盤價": "{:,.2f}",
-        "市值（元）": "{:,.0f}", "未實現損益（元）": "{:+,.0f}", "報酬率（%）": "{:+.2f}",
-    }, na_rep="-").map(_pnl_color, subset=["未實現損益（元）", "報酬率（%）"])
-    st.dataframe(
-        styled, hide_index=True, use_container_width=True,
-        column_config={
-            "刪除": st.column_config.ButtonColumn(
-                "刪除", width="small", type="secondary",
-                key="portfolio_remove_click", on_click=_remove_selected,
-                args=(database, user_id, summary["id"].tolist()),
-            ),
-        },
-    )
-    st.caption("損益以最新收盤價（未還原）計算，未計手續費、證交稅與股利。")
->>>>>>> origin/main
 
 def _sell_row_background(row: pd.Series) -> list[str]:
     return [f"background-color: {SELL_ROW_COLOR}" if row["類型"] == SELL else ""] * len(row)
@@ -530,7 +474,6 @@ def render_portfolio(stocks: dict[str, pd.DataFrame], navigate=None, *, database
     by_id = frames_by_stock_id(stocks)
     stock_labels = [label for label, frame in stocks.items() if not frame.empty]
 
-<<<<<<< HEAD
     def load():
         holdings, sales = database.list_holdings(user_id), database.list_sales(user_id)
         prices = with_stored_prices(by_id, [lot["stock_id"] for lot in holdings], database)
@@ -547,15 +490,11 @@ def render_portfolio(stocks: dict[str, pd.DataFrame], navigate=None, *, database
         st.error("目前無法讀取持股，請稍後再試。")
         return
     held_labels = list(dict.fromkeys(summary["label"]))
-=======
-    totals_area = st.container()
->>>>>>> origin/main
     if stock_labels:
         _render_add_form(database, user_id, stock_labels, held_labels)
     else:
         st.warning("目前沒有可選擇的股票行情，請先用上方搜尋框查詢股票。")
     try:
-<<<<<<< HEAD
         summary, realized, records = load()  # 重新讀取，表單剛送出的紀錄立即反映
     except (OSError, sqlite3.Error, ValueError):
         st.error("目前無法讀取持股，請稍後再試。")
@@ -564,12 +503,3 @@ def render_portfolio(stocks: dict[str, pd.DataFrame], navigate=None, *, database
         _render_totals(summary, realized)
     _render_records(records, database, user_id)
     _render_overview(summary)
-=======
-        summary = holding_summary(database.list_holdings(user_id), by_id)
-    except (OSError, sqlite3.Error):
-        st.error("目前無法讀取持股，請稍後再試。")
-        return
-    with totals_area:
-        _render_totals(summary)
-    _render_overview(summary, database, user_id)
->>>>>>> origin/main

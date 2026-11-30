@@ -231,19 +231,6 @@ def render_comparison(
                 user_id, favorite_ids = current_watchlist(database)
                 if user_id is None:
                     st.info("請先登入後再使用最愛股票比較")
-<<<<<<< HEAD
-                else:
-                    selected_before_add = list(st.session_state.get("comparison_selected", []))
-                    if not selected_before_add:
-                        st.warning("請先選擇要加入最愛的比較股票")
-                    else:
-                        for label in selected_before_add:
-                            stock_id = label.split(" ", 1)[0]
-                            if stock_id not in favorite_ids:
-                                database.add_to_watchlist(user_id, stock_id)
-
-                        st.rerun()
-=======
                     return
                 selected_labels = list(st.session_state.get("comparison_selected", []))
                 if not selected_labels:
@@ -253,7 +240,6 @@ def render_comparison(
                     stock_id = label.split(" ", 1)[0]
                     if stock_id not in favorite_ids and database.add_to_watchlist(user_id, stock_id):
                         favorite_ids.append(stock_id)
->>>>>>> origin/main
             except (OSError, sqlite3.Error, ValueError):
                 st.warning("目前無法載入最愛股票，請稍後再試")
 

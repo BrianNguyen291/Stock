@@ -174,11 +174,7 @@ def test_logged_in_user_adds_holding_and_sees_profit(page, monkeypatch):
     assert not any(select.label == "刪除持股" for select in app.selectbox)
     import portfolio
 
-<<<<<<< HEAD
     holding_ids = [("買進", holding["id"]) for holding in database.list_holdings(user_id)]
-=======
-    holding_ids = [holding["id"] for holding in database.list_holdings(user_id)]
->>>>>>> origin/main
     with monkeypatch.context() as callback_context:
         callback_context.setattr(portfolio.st, "session_state", {"portfolio_remove_click": {"row": 0}})
         portfolio._remove_selected(database, user_id, holding_ids)
