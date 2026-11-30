@@ -50,6 +50,7 @@ def test_stock_picker_clears_previous_page_slot_on_navigation(monkeypatch, tmp_p
     assert not app.exception
     assert app.main.children[0].type == "empty"
     assert app.subheader[0].value == "條件選股"
+<<<<<<< HEAD
 
 
 # ---------- 市場焦點卡片：加權指數與熱門股的走勢 ----------
@@ -123,3 +124,5 @@ def test_failed_history_fetch_leaves_card_without_sparkline(monkeypatch):
     home._focus_histories.clear()
     assert home._focus_histories((("TAIEX", _date(2026, 11, 27)),)) == {"TAIEX": []}
     home._focus_histories.clear()
+=======
+>>>>>>> origin/main
